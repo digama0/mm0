@@ -205,18 +205,18 @@ $ ~E. a E. r E. v getTerm env id a r v /\
   E. sd (getSD env (fst ret) sd /\ ~ sPure sd) $;
 
 --| Is this a valid definition in the given environment? A definition is valid
---| if it is a valid term, and the definition typechecks, and all free variables
---| are declared in the return type. (Note in particular that dummies cannot
---| appear in the return type dependencies, so this ensures that all dummies are
---| bound by the definition.)
+--| if it is a valid term, no dummy has a `free` sort, the definition
+--| typechecks, and all free variables are declared in the return type.
+--| (Note in particular that dummies cannot appear in the return type
+--| dependencies, so this ensures that all dummies are bound by the definition.)
 --|
 --| `DefOk : Env -> TermID -> Ctx -> DepType -> Bool`
-def DefOk (env id args ret ds e .ctx .v .s .sd: nat): wff =
-$ TermOk env id args ret /\ [ appendDummies args ds / ctx ]
+def DefOk (env id args ret ds e .ctx .v .dd .sd: nat): wff =
+$ TermOk env id args ret /\
+  A. dd (dd IN ds -> E. sd (getSD env dd sd /\ ~sFree sd)) /\
+  [ appendDummies args ds / ctx ]
   (Ctx env ctx /\ Expr env ctx e (fst ret) /\
-    A. v (Free env ctx e v -> v e. snd ret \/
-      E. sd E. s (nth v ctx = suc (PBound s) /\
-        getSD env s sd /\ sFree sd))) $;
+    A. v (Free env ctx e v -> v e. snd ret)) $;
 
 --| Is this a valid declaration in the environment?
 --|
@@ -354,7 +354,7 @@ theorem VerifyConvCong (env ctx f cs e1 e2 s: nat) {args ret o es1 es2: nat}:
       VerifyConvs env ctx cs es1 es2 args /\
       s = fst ret) $;
 theorem VerifyConvUnfold (env ctx f zs e1 e2 s: nat)
-  {args ret ys val es a y z e i: nat}:
+  {args ret ys val es a y z e i j: nat}:
   $ VerifyConv env ctx (CUnfold f es zs) e1 e2 s <->
     E. args E. ret E. ys E. val (
       getTerm env f args ret (suc (ys, val)) /\
@@ -362,6 +362,7 @@ theorem VerifyConvUnfold (env ctx f zs e1 e2 s: nat)
       es, args e. all2 (S\ e, {a | ExprBi env ctx e a}) /\
       ys, zs e. all2 (S\ y, {z | nth z ctx = suc (PBound y) /\
         A. e (e IN es -> ~HasVar ctx e z)}) /\
+      A. i A. j A. z (nth i zs = suc z -> nth j zs = suc z -> i = j) /\
       e2 = substExpr (es ++ map (\ i, SVar i) zs) val) $;
 
 --| The main proof checking function.
@@ -384,8 +385,7 @@ theorem VerifyProofThm (env ctx hs args2 hs2 ret2 es ps ret: nat)
   $ VerifyProof env ctx hs (VThm args2 hs2 ret2 es ps) ret <->
       getThm env args2 hs2 ret2 /\
       es, args2 e. all2 (S\ e, {a | ExprBi env ctx e a}) /\
-      A. u A. v (E. s nth u ctx = suc (PBound s) ->
-        v < len ctx -> ~HasVar ctx (SVar v) u ->
+      A. u A. v (E. s nth u args2 = suc (PBound s) -> ~HasVar args2 (SVar v) u ->
         A. y A. e2 (nth u es = suc (SVar y) -> nth v es = suc e2 ->
           ~HasVar ctx e2 y)) /\
       ps, hs2 e. all2 (S\ p, {h | VerifyProof env ctx hs p (substExpr es h)}) /\
@@ -410,10 +410,11 @@ theorem EnvFullAxiom (env a h r: nat):
   $ EnvFull (env |> DAxiom a h r) <-> EnvFull env $;
 theorem EnvFullDef (env id a r o: nat):
   $ EnvFull (env |> DDef id a r o) <-> EnvFull env /\ o != 0 $;
-theorem EnvFullThm (env a h r: nat) {ds pf ctx: nat}:
+theorem EnvFullThm (env a h r: nat) {ds pf ctx dd dsd: nat}:
   $ EnvFull (env |> DThm a h r) <-> EnvFull env /\
     E. ds E. pf E. ctx (
       ctx = appendDummies a ds /\ Ctx env ctx /\
+      A. dd (dd IN ds -> E. dsd (getSD env dd dsd /\ ~sFree dsd)) /\
       VerifyProof env ctx h pf r) $;
 
 --| A specification is provable if some extension of the specification has a proof.

@@ -418,18 +418,18 @@ $ ~E. a E. r E. v getTerm env id a r v /\
   E. sd (getSD env (fst ret) sd /\ ~ sPure sd) $;
 
 --| Is this a valid definition in the given environment? A definition is valid
---| if it is a valid term, and the definition typechecks, and all free variables
---| are declared in the return type. (Note in particular that dummies cannot
---| appear in the return type dependencies, so this ensures that all dummies are
---| bound by the definition.)
+--| if it is a valid term, no dummy has a `free` sort, the definition
+--| typechecks, and all free variables are declared in the return type.
+--| (Note in particular that dummies cannot appear in the return type
+--| dependencies, so this ensures that all dummies are bound by the definition.)
 --|
 --| `DefOk : Env -> TermID -> Ctx -> DepType -> Bool`
-@_ def DefOk (env id args ret ds e .ctx .v .s .sd: nat): wff =
-$ TermOk env id args ret /\ [ appendDummies args ds / ctx ]
+@_ def DefOk (env id args ret ds e .ctx .v .dd .sd: nat): wff =
+$ TermOk env id args ret /\
+  A. dd (dd IN ds -> E. sd (getSD env dd sd /\ ~sFree sd)) /\
+  [ appendDummies args ds / ctx ]
   (Ctx env ctx /\ Expr env ctx e (fst ret) /\
-    A. v (Free env ctx e v -> v e. snd ret \/
-      E. sd E. s (nth v ctx = suc (PBound s) /\
-        getSD env s sd /\ sFree sd))) $;
+    A. v (Free env ctx e v -> v e. snd ret)) $;
 
 @_ local def DeclThm_aux (env: nat): set =
 $ S\ args, S\ hs, {ret | Ctx env args /\ all {x | ExprProv env args x} (ret : hs)} $;
@@ -859,6 +859,7 @@ $ CExprRec
         es, args e. all2 (S\ e, {a | ExprBi env ctx e a}) /\
         ys, zs e. all2 (S\ y, {z | nth z ctx = suc (PBound y) /\
           A. e (e IN es -> ~HasVar ctx e z)}) /\
+        A. i A. j A. z (nth i zs = suc z -> nth j zs = suc z -> i = j) /\
         e2 = substExpr (es ++ map (\ i, SVar i) zs) val)})) $;
 
 --| Checking a conversion proof `c : (e1 : s) = (e2 : s)`.
@@ -1013,11 +1014,12 @@ theorem VerifyConv_aux_Unfold:
       es, args e. all2 (S\ e, {a | ExprBi env ctx e a}) /\
       ys, zs e. all2 (S\ y, {z | nth z ctx = suc (PBound y) /\
         A. e (e IN es -> ~HasVar ctx e z)}) /\
+      A. i A. j A. z (nth i zs = suc z -> nth j zs = suc z -> i = j) /\
       e2 = substExpr (es ++ map (\ i, SVar i) zs) val)}) $ =
 (named '(eqtr CExprRec_CUnfold @ appslame @ appslamed @ applamed ,eqtac));
 
 pub theorem VerifyConvUnfold (env ctx f zs e1 e2 s: nat)
-  {args ret ys val es a y z e i: nat}:
+  {args ret ys val es a y z e i j: nat}:
   $ VerifyConv env ctx (CUnfold f es zs) e1 e2 s <->
     E. args E. ret E. ys E. val (
       getTerm env f args ret (suc (ys, val)) /\
@@ -1025,20 +1027,21 @@ pub theorem VerifyConvUnfold (env ctx f zs e1 e2 s: nat)
       es, args e. all2 (S\ e, {a | ExprBi env ctx e a}) /\
       ys, zs e. all2 (S\ y, {z | nth z ctx = suc (PBound y) /\
         A. e (e IN es -> ~HasVar ctx e z)}) /\
+      A. i A. j A. z (nth i zs = suc z -> nth j zs = suc z -> i = j) /\
       e2 = substExpr (es ++ map (\ i, SVar i) zs) val) $ =
 (named @ focus
   '(bitr (elneq2 VerifyConv_aux_Unfold) @ bitr (ellower @ trud _) @
     elsabe @ elsabed @ elabed @ exeqd @ exeqd @ exeqd @ exeqd ,eqtac)
   '(sabfin (eexsabd @ eelabd @ syl6ibr elsn @ a1i @
-      eex @ eex @ eex @ eex an4lr) (a1i finns) @
+      eex @ eex @ eex @ eex an5lr) (a1i finns) @
     sabfin
       (eelabd @ a1i @ eex @ eex @ eex @ eex @
         mpbird (eleq1d anr) @ appelima (a1i lamisf) (a1i @ mpbir (eleq2 dmlam) elv) @
-        sylibr elupto @ syl (lttr @ mpbi leltsuc leprid2) @ syl getTerm_valltid an5l)
+        sylibr elupto @ syl (lttr @ mpbi leltsuc leprid2) @ syl getTerm_valltid an6l)
       (a1i @ finlamima finns) @
     a1i @ finss (mpbi ssab @ ax_gen @ eex @ eex @ eex @ eex @
-      mpbird (lteq1d an3lr) @ syl (lelttr fstleid) @
-      syl getTerm_retltid an5l) ltfin));
+      mpbird (lteq1d an4lr) @ syl (lelttr fstleid) @
+      syl getTerm_retltid an6l) ltfin));
 
 @_ local def VerifyProof_aux (env ctx hs: nat): set =
 $ VExprRec
@@ -1046,8 +1049,7 @@ $ VExprRec
     (\\ args2, \\ hs2, \\ ret2, \\ es, \\ ps, \ ih, lower {ret |
       getThm env args2 hs2 ret2 /\
       es, args2 e. all2 (S\ e, {a | ExprBi env ctx e a}) /\
-      A. u A. v (E. s nth u ctx = suc (PBound s) ->
-        v < len ctx -> ~HasVar ctx (SVar v) u ->
+      A. u A. v (E. s nth u args2 = suc (PBound s) -> ~HasVar args2 (SVar v) u ->
         A. y A. e2 (nth u es = suc (SVar y) -> nth v es = suc e2 ->
           ~HasVar ctx e2 y)) /\
       ih, hs2 e. all2 (S\ p, {h | substExpr es h e. p}) /\
@@ -1084,8 +1086,7 @@ theorem VerifyProof_aux_Thm:
   $ VerifyProof_aux env ctx hs @ VThm args2 hs2 ret2 es ps = lower {ret |
       getThm env args2 hs2 ret2 /\
       es, args2 e. all2 (S\ e, {a | ExprBi env ctx e a}) /\
-      A. u A. v (E. s nth u ctx = suc (PBound s) ->
-        v < len ctx -> ~HasVar ctx (SVar v) u ->
+      A. u A. v (E. s nth u args2 = suc (PBound s) -> ~HasVar args2 (SVar v) u ->
         A. y A. e2 (nth u es = suc (SVar y) -> nth v es = suc e2 ->
           ~HasVar ctx e2 y)) /\
       ps, hs2 e. all2 (S\ p, {h | VerifyProof env ctx hs p (substExpr es h)}) /\
@@ -1096,7 +1097,8 @@ theorem VerifyProof_aux_Thm:
     aneqd (aneqd (aneqd (aneqd
       (getThmeqd eqidd an5l an4lr an3lr)
       (eleq1d @ preqd anllr an5l))
-      (aleqd @ aleqd @ imeq2d @ imeq2d @ imeq2d @ aleqd @ aleqd @
+      (aleqd @ aleqd @ imeqd (exeqd @ eqeq1d @ ntheq2d an5l) @
+        imeqd (noteqd @ HasVareq1d an5l) @ aleqd @ aleqd @
         imeqd (eqeq1d @ ntheq2d anllr) @ imeq1d (eqeq1d @ ntheq2d anllr)))
       (syl6bb _ @ eleqd (preqd anr an4lr) (all2eqd @ sabeqd @ abeqd @ eleq1d @ substExpreq1d anllr)))
       (eqeq1d @ substExpreqd anllr an3lr))
@@ -1111,8 +1113,7 @@ pub theorem VerifyProofThm (env ctx hs args2 hs2 ret2 es ps ret: nat)
   $ VerifyProof env ctx hs (VThm args2 hs2 ret2 es ps) ret <->
       getThm env args2 hs2 ret2 /\
       es, args2 e. all2 (S\ e, {a | ExprBi env ctx e a}) /\
-      A. u A. v (E. s nth u ctx = suc (PBound s) ->
-        v < len ctx -> ~HasVar ctx (SVar v) u ->
+      A. u A. v (E. s nth u args2 = suc (PBound s) -> ~HasVar args2 (SVar v) u ->
         A. y A. e2 (nth u es = suc (SVar y) -> nth v es = suc e2 ->
           ~HasVar ctx e2 y)) /\
       ps, hs2 e. all2 (S\ p, {h | VerifyProof env ctx hs p (substExpr es h)}) /\
@@ -1144,6 +1145,7 @@ $ rlrec 1 (\\ e, \\ d, \ ih, case (\ x, ih)
     (\\ id, \\ a, \\ r, \ o, nat (true ih /\ o != 0))
     (\\ a, \\ h, \ r, nat (true ih /\ E. ds E. pf E. ctx (
         ctx = appendDummies a ds /\ Ctx e ctx /\
+        A. dd (dd IN ds -> E. dsd (getSD e dd dsd /\ ~sFree dsd)) /\
         VerifyProof e ctx h pf r)))) @ d) env $;
 
 theorem EnvFull_aux_0: $ EnvFull_aux 0 = 1 $ = (named 'rlrec0);
@@ -1152,6 +1154,7 @@ theorem EnvFull_aux_S: $ EnvFull_aux (env |> d) = case (\ x, EnvFull_aux env)
     (\\ id, \\ a, \\ r, \ o, nat (true (EnvFull_aux env) /\ o != 0))
     (\\ a, \\ h, \ r, nat (true (EnvFull_aux env) /\ E. ds E. pf E. ctx (
         ctx = appendDummies a ds /\ Ctx env ctx /\
+        A. dd (dd IN ds -> E. dsd (getSD env dd dsd /\ ~sFree dsd)) /\
         VerifyProof env ctx h pf r)))) @ d $ =
 '(eqtr {rlrecS : $ _ = _ @ (_, _, EnvFull_aux env) $} @
   appslame @ appslamed @ applamed ,eqtac);
@@ -1175,10 +1178,11 @@ pub theorem EnvFullDef (env id a r o: nat):
   $ EnvFull (env |> DDef id a r o) <-> EnvFull env /\ o != 0 $ =
 (named '(bitr (trueeq @ eqtr EnvFull_aux_S @ eqtr caser @ eqtr casel @
     appslame @ appslamed @ appslamed @ applamed ,eqtac) truenat));
-pub theorem EnvFullThm (env a h r: nat) {ds pf ctx: nat}:
+pub theorem EnvFullThm (env a h r: nat) {ds pf ctx dd dsd: nat}:
   $ EnvFull (env |> DThm a h r) <-> EnvFull env /\
     E. ds E. pf E. ctx (
       ctx = appendDummies a ds /\ Ctx env ctx /\
+      A. dd (dd IN ds -> E. dsd (getSD env dd dsd /\ ~sFree dsd)) /\
       VerifyProof env ctx h pf r) $ =
 (named '(bitr (trueeq @ eqtr EnvFull_aux_S @ eqtr caser @ eqtr caser @
     appslame @ appslamed @ applamed ,eqtac) truenat));

@@ -304,7 +304,7 @@ For example, if
 
 then for the term `foo a b P`, we have `FV(foo a b P) = (FV(P) \ {a}) u. {b}`, so that if `P := (a = b /\ a = c)` then `FV(P) = {a,b,c}` and `FV(foo a b P) = {b,c}`.
 
-We require for a definition, that every free variable in the definiens with a  `free` sort is among the declared dependencies of the definition (i.e. the return type is `wff x` if `x` is free in the definiens and the sort of `x` is declared as `free`).
+We require for a definition, that every free variable in the definiens is among the declared dependencies of the definition (i.e. the return type is `wff x` if `x` is free in the definiens). Since dummy variables cannot appear in the return type, this means that every dummy variable must be bound in the definiens.
 
 Definition substitution
 ---
