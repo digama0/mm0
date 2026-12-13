@@ -4382,7 +4382,7 @@ impl<'a, 'n> InferCtx<'a, 'n> {
   fn check_block(&mut self, span: &'a FileSpan, bl: &'a ast::Block, tgt: Ty<'a>) -> (hir::Block<'a>, RExpr<'a>) {
     let (mut bl, (mut pe, ty)) = self.lower_block(span, bl, ExpectExpr::HasTy(tgt));
     if let Err(coe) = self.relate_ty(span, pe.ok(), ty, tgt, Relation::Coerce) {
-      let mut e = bl.expr.take().map_or_else(|| hir::Spanned {span, k:
+      let mut e = bl.expr.take().map_or(hir::Spanned {span, k:
         (hir::ExprKind::Unit, (Some(self.common.e_unit), self.common.t_unit))}, |e| *e);
       for c in coe { (e, pe) = self.apply_coe_expr(c, (e, pe)) }
       bl.expr = Some(Box::new(e))
@@ -4456,7 +4456,7 @@ impl<'a, 'n> InferCtx<'a, 'n> {
           _ => intern!(self, TyKind::Struct(t_rets)),
         };
         let mut body = self.check_block(span, body, sigma).0;
-        let e = body.expr.take().map_or_else(|| hir::Spanned {span, k:
+        let e = body.expr.take().map_or(hir::Spanned {span, k:
           (hir::ExprKind::Unit, (Some(self.common.e_unit), self.common.t_unit))}, |e| *e);
         let (span, k) = match t_rets.len() {
           0 => {
