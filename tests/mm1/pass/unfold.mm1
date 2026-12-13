@@ -1,0 +1,8 @@
+-- The unused argument only appears in the conversion, once as part of
+-- the expanded term and once in the argument list of its unfold step.
+strict provable sort wff;
+term a: wff;
+term b: wff;
+def first (x _y: wff): wff = $ x $;
+def selected: wff = $ first a b $;
+pub theorem example (h: $ a $): $ selected $ = 'h;
