@@ -443,9 +443,7 @@ impl Importer<'_> {
           while self.close().is_none() {self.ident_err()?;} // ignore dummies
           let c = self.conv(de, vars, proofs)?;
           self.close_err()?;
-          let lhs = de.add(ProofHash::Term(tid, ns.clone().into()));
-          let l2 = ProofHash::conv_side(de, c, false);
-          ProofHash::Unfold(tid, ns.into(), lhs, l2, c)
+          ProofHash::unfold(de, tid, ns.into(), c)
         }
         AtomId::LET => {
           if ty != ProofKind::Proof {

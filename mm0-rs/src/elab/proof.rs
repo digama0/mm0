@@ -694,6 +694,16 @@ pub enum ProofHash {
 }
 
 impl ProofHash {
+  /// Build an unfold step from its arguments and the conversion of its body.
+  pub(crate) fn unfold(de: &mut impl IDedup<Self>, t: TermId, args: Box<[usize]>, c: usize) -> Self {
+    // Both the lhs term and the unfold node consume the arguments, even
+    // when the body of the definition ignores one of them.
+    for &i in &*args { de.reuse(i); }
+    let lhs = de.add_direct(Self::Term(t, args.clone()));
+    let sub_lhs = Self::conv_side(de, c, false);
+    Self::Unfold(t, args, lhs, sub_lhs, c)
+  }
+
   /// Apply a substitution, while preserving sharing. The `n_heap` array contains
   /// indexes for substituted subterms, in case we see the same subterm multiple times.
   pub fn subst(env: &Environment, de: &mut impl IDedup<Self>,
@@ -910,11 +920,9 @@ impl NodeHash for ProofHash {
                 .ok_or_else(|| nh.err(&ty, "expected a term"))?;
               let mut ns = Vec::new();
               for e in Uncons::from(es) { ns.push(de.dedup(nh, ProofKind::Expr, &e)?) }
-              let lhs = de.add_direct(ProofHash::Term(tid, ns.clone().into()));
               let c = de.dedup(nh, ProofKind::Conv, &prf)?;
               let c = Self::as_conv(de, c);
-              let l2 = Self::conv_side(de, c, false);
-              ProofHash::Unfold(tid, ns.into(), lhs, l2, c)
+              Self::unfold(de, tid, ns.into(), c)
             },
             _ => return Err(nh.err(&th_head, format!("term/theorem '{}' not declared", adata.name)))
           }
