@@ -35,6 +35,14 @@ static VFS: LazyLock<Vfs> = LazyLock::new(|| Vfs(Mutex::new(HashMap::new())));
 static QUIET: AtomicBool = AtomicBool::new(false);
 static MAX_EMITTED_ERROR: AtomicU8 = AtomicU8::new(0);
 
+fn exit_on_diagnostics(threshold: ErrorLevel) {
+  #[allow(clippy::manual_assert)]
+  if threshold as u8 <= MAX_EMITTED_ERROR.load(Ordering::Relaxed) {
+    #[cfg(test)] panic!("errors emitted");
+    #[cfg(not(test))] std::process::exit(1);
+  }
+}
+
 /// The cached [`Environment`](crate::elab::environment::Environment) representing a
 /// completed parse, or an incomplete parse.
 #[cfg_attr(feature = "memory", derive(DeepSizeOf))]
@@ -593,6 +601,9 @@ impl Args {
     QUIET.store(self.quiet, Ordering::Relaxed);
     let (file, env) = elab_for_result(path.clone(), self.cache)?;
     let env = env.unwrap_or_else(|| std::process::exit(1));
+    // Error recovery can leave definitions without values. Stop before
+    // opening the output files or handing this environment to an exporter.
+    exit_on_diagnostics(ErrorLevel::Error);
     if let Some(s) = self.output_str {
       if let Err((fsp, e)) =
         if s == "-" { env.run_output(io::stdout()) }
@@ -626,12 +637,7 @@ impl Args {
         ex.finish()?;
       }
     }
-    let max_error = if self.warn_as_error { ErrorLevel::Warning } else { ErrorLevel::Error };
-    #[allow(clippy::manual_assert)]
-    if max_error as u8 <= MAX_EMITTED_ERROR.load(Ordering::Relaxed) {
-      #[cfg(test)] panic!("errors emitted");
-      #[cfg(not(test))] std::process::exit(1);
-    }
+    exit_on_diagnostics(if self.warn_as_error { ErrorLevel::Warning } else { ErrorLevel::Error });
     Ok(())
   }
 }
