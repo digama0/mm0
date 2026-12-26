@@ -1,0 +1,17 @@
+sort nat;
+provable sort wff;
+term fal: wff; prefix fal: $F.$ prec max;
+term eq {x y: nat}: wff x y; infixl eq: $=$ prec 50;
+term ex {x: nat} (p: wff x): wff; prefix ex: $E.$ prec 41;
+term all {x: nat} (p: wff x): wff; prefix all: $A.$ prec 41;
+
+--| There is an x equal to y.
+axiom ex_eq {x y: nat}: $ E. x x = y $;
+--| p does not depend on x, so the quantifier can be dropped.
+axiom ex_elim {x: nat} (p: wff): $ E. x p $ > $ p $;
+--| Generalization.
+axiom gen {x: nat} (p: wff x): $ p $ > $ A. x p $;
+--| There are at least two numbers.
+axiom two {x y: nat}: $ A. x x = y $ > $ F. $;
+
+theorem false: $ F. $;
