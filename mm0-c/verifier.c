@@ -445,6 +445,7 @@ u8* run_proof(proof_mode mode, u8* cmd) {
           u64 deps = e->type & TYPE_DEPS_MASK;
           if (target & TYPE_BOUND_MASK) {
             g_deps[bound++] = deps;
+            if (mode == Thm) accum |= deps;
           } else {
             if (mode == Def)
               for (u8 j = 0; j < bound; j++)

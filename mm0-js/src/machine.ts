@@ -695,10 +695,11 @@ export class Machine {
         if (data >= this.limits.terms) throw new MachineError('term out of range');
         const td = this.file.term(data);
         const args = this.popnExprs(td.numArgs);
-        // The result's dependency set. A bound argument contributes nothing
-        // directly -- it is *recorded*, because the binders that follow may
-        // declare that they depend on it -- while a regular argument
-        // contributes its own dependencies.
+        // The result's dependency set. In a definition a bound argument
+        // contributes nothing directly -- it is *recorded*, because the binders
+        // that follow may declare that they depend on it -- while a regular
+        // argument contributes its own dependencies. In a theorem every
+        // argument contributes, bound or not.
         let accLo = 0, accHi = 0;
         let nbound = 0;
         for (let i = 0; i < td.numArgs; i++) {
@@ -714,6 +715,10 @@ export class Machine {
             this.boundLo[nbound] = dLo;
             this.boundHi[nbound] = dHi;
             nbound++;
+            if (this.mode === PMODE.THM) {
+              accLo |= dLo;
+              accHi |= dHi;
+            }
           } else {
             if (this.mode === PMODE.DEF) {
               // In a definition the bound arguments really are bound: a
