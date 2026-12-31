@@ -10,8 +10,9 @@
 # `invalid command keyword` whatever the .mmb contains -- use ./run-np.sh,
 # which builds mm0-c with NO_PARSER, and ./run-mm0-js.sh.
 
-if [ -f $1.mm0 ]; then
-  mm0-c $1.mmb < $1.mm0
+MM0_C=${MM0_C:-mm0-c}
+if [ -f "$1.mm0" ]; then
+  "$MM0_C" "$1.mmb" < "$1.mm0"
 else
-  mm0-c $1.mmb < /dev/null
+  "$MM0_C" "$1.mmb" < /dev/null
 fi

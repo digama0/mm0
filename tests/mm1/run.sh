@@ -3,4 +3,5 @@
 # Usage: ./run.sh pass/TEST
 #              or fail/TEST
 
-mm0-rs compile $1.mm1
+MM0_RS=${MM0_RS:-mm0-rs}
+"$MM0_RS" compile "$1.mm1"

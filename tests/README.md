@@ -4,6 +4,9 @@ This folder holds various tests for MM0, MM1, MMU, and MMB.
 
 * `mm0_mmu/{pass, fail}`: Integration tests for MM0 + MMU that should pass or fail.
 * `mm1/pass`: MM1 files that should elaborate successfully.
+* `lsp`: Rust and Haskell LSP integration tests, including a shared diagnostics
+  and document-symbol parity check. Set `MM0_RS` and `MM0_HS` to the binaries
+  to test, or put them on `PATH`.
 * `mmb/{run, fail, fail-index, pass}`: MMB binaries, grouped by the verdict
   each verifier is expected to reach.
 * `spec-x86`: Differential tests of the `x86.mm0` instruction decoder against

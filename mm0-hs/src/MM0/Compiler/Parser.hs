@@ -7,7 +7,7 @@ module MM0.Compiler.Parser (parseAST, runParser, PosState(..),
 
 import Prelude hiding (span)
 import Control.Applicative hiding (many, some, (<|>), Const)
-import Control.Monad
+import Control.Monad (liftM3, liftM4, void)
 import Control.Monad.State.Class
 import qualified Control.Monad.Trans.State as ST
 import Data.Void
@@ -17,17 +17,18 @@ import Data.List.NonEmpty (NonEmpty(..))
 import Text.Megaparsec hiding (runParser, runParser', ParseError, unPos)
 import qualified Text.Megaparsec as MT
 import Text.Megaparsec.Char
+import Text.Megaparsec.State (Layout(..))
 import qualified Data.Set as S
 import qualified Data.Vector as V
 import qualified Data.Text as T
-import qualified Text.Builder as TB
+import qualified TextBuilder as TB
 import qualified Text.Megaparsec.Char.Lexer as L
 import MM0.Compiler.AST
 import MM0.Util
 
 -- TODO: This should be in Megaparsec
 initialPosState :: String -> s -> PosState s
-initialPosState name s = PosState s 0 (initialPos name) (mkPos 2) ""
+initialPosState name s = PosState s 0 (initialPos name) (mkPos 2) "" (Layout 0 0 0)
 
 type ParseError = MT.ParseError T.Text Void
 type Parser = ParsecT Void T.Text (ST.State [ParseError])
@@ -198,7 +199,7 @@ declStmt = fmap toSpan <$> do
         (DKTheorem <$ kw "theorem") <|> (DKDef <$ kw "def")
   commit' $ do
     px <- getOffset
-    x <- ident
+    x <- ident_
     bis <- binders
     ret <- optional (symbol ":" *> sepBy1 ptype (symbol ">"))
     o <- getOffset
@@ -329,7 +330,7 @@ importStmt :: Parser (Maybe (Span Stmt))
 importStmt = mSpan (kw "import" >> commit (Import <$> lexeme (span strLit)))
 
 strLit :: Parser T.Text
-strLit = single '"' *> (TB.run <$> p) where
+strLit = single '"' *> (TB.toText <$> p) where
   p = do
     toks <- TB.text <$>
       takeWhileP (Just "end of string") (\c -> c /= '\\' && c /= '"')
@@ -357,12 +358,12 @@ lispVal =
 
 listVal :: Parser LispAST
 listVal =
-  (lexeme "@" *> ((\e -> AList [e]) <$> span listVal)) <|>
+  (symbol "@" *> ((\e -> AList [e]) <$> span listVal)) <|>
   listVal1 <|> return (AList [])
   where
   listVal1 = lispVal >>= \l ->
     try (cons l <$> listVal) <|>
-    (ADottedList l [] <$> (lexeme "." *> lispVal))
+    (ADottedList l [] <$> (symbol "." *> lispVal))
 
 cons :: AtLisp -> LispAST -> LispAST
 cons l (AList r) = AList (l : r)
@@ -388,6 +389,7 @@ toCurlyList (Span r@(o, _) e) =
 hashAtom :: T.Text -> Parser LispAST
 hashAtom "t" = return (ABool True)
 hashAtom "f" = return (ABool False)
+hashAtom "undef" = return (AAtom False "#undef")
 hashAtom _ = empty
 
 atom :: T.Text -> Parser LispAST
