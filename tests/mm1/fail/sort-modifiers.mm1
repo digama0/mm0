@@ -1,0 +1,32 @@
+-- Every declaration in this file breaks a rule about sorts or variables. The lisp functions
+-- `add-term!` and `add-thm!` are used because there are fewer checks before the final one.
+delimiter $ ( ) $;
+strict provable sort wff;
+pure sort var;
+provable free sort prf;
+sort nat;
+
+term im (a b: wff): wff;
+term al {x: nat} (p: wff x): wff;
+term eq (a b: nat): wff;
+term pr {x: prf}: wff;
+
+-- Sort modifiers
+term strict1 {x: wff}: wff;
+term pure1: var;
+def free1 {.x: prf}: wff = $ pr x $;
+axiom provable1 {x: nat}: $ x $;
+do (add-term! 'strict2 '((x wff)) 'wff);
+do (add-term! 'pure2 () 'var);
+do (add-term! 'free2 () 'wff () '((x prf)) '(pr x));
+do (add-thm! 'provable2 '((x nat)) () 'x);
+
+-- Sorts of arguments
+do (add-term! 'sort1 '((x nat)) 'wff () () '(im (eq x x) x));
+do (add-term! 'bound1 '((a nat ())) 'wff () () '(al a (eq a a)));
+
+-- Free variables of definitions
+do (add-term! 'free-var1 '((x nat)) 'wff () () '(eq x x));
+do (add-term! 'free-var2 () 'wff () '((y nat)) '(eq y y));
+do (add-term! 'free-var3 '((x nat)) 'wff () () '(al x (eq x x)));
+do (add-term! 'free-var4 '((x nat)) '(wff (x)) () '((y nat)) '(im (al y (eq x y)) (eq y x)));

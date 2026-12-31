@@ -1,0 +1,9 @@
+-- `mm0-rs` allows the same variable for two dummy variables that are only used once.
+-- The rest of the proof still has to be checked after that.
+delimiter $ ( ) $;
+provable sort wff;
+sort nat;
+term F: wff;
+term same {x y: nat}: wff;
+axiom same_self {x: nat}: $ same x x $;
+theorem bad {x: nat}: $ F $;

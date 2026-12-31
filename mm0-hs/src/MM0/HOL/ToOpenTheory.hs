@@ -2,11 +2,13 @@
 module MM0.HOL.ToOpenTheory (writeOT, otToString) where
 
 import Prelude hiding (log)
+import Control.Monad
 import Data.Default
 import Data.Semigroup
 import Control.Monad.Reader
 import Control.Monad.Writer
 import Control.Monad.State.Strict
+import Data.Maybe (fromMaybe)
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
 import qualified Data.Text as T
@@ -415,8 +417,8 @@ makeSubstTerm g ctx vm es = \t ->
     Term -> (Term, Sort, OTConv m)
   makeSubstTerm' _ vm' _ (LVar x) = let (s, y) = vm' M.! x in
     (LVar y, s, OTCRefl (app "varTerm" [pushVar y (SType [] s)]))
-  makeSubstTerm' ctx' _ _ (RVar v []) =
-    let (SLam [] t, so) = em M.! v in (t, so, OTCRefl (void $ pushTerm ctx' t))
+  makeSubstTerm' ctx' _ _ (RVar v [])
+    | (SLam [] t, so) <- em M.! v = (t, so, OTCRefl (void $ pushTerm ctx' t))
   makeSubstTerm' ctx' vm' _ (RVar v xs) = case go ss ys of
     (pushL, pushE) -> (t', so, OTCEq $ do
       ls <- pushL
@@ -428,7 +430,7 @@ makeSubstTerm g ctx vm es = \t ->
     t' = vsubstTerm (M.fromList (zip (fst <$> ss) ys)) t
     go :: [(Ident, Sort)] -> [Ident] ->
       (OTM m [Int], [Int] -> Maybe (OTM m ()) -> OTM m ())
-    go [] [] = (pushTerm ctx' t' >> return [], \[] (Just e) -> e)
+    go [] [] = (pushTerm ctx' t' >> return [], \_ -> fromMaybe (error "incorrect number of args"))
     go ((_, s) : ss') (y : ys') = (pushL', pushE') where
       (pushL, pushE) = go ss' ys'
       pushL' = do

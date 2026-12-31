@@ -1,0 +1,6 @@
+(sort wff provable)
+(term unit () (wff ()))
+(axiom proof_of_unit () () (unit))
+(axiom cast ((a wff ()) (c wff ()) (b wff ())) (b) b)
+(theorem unit_again () () (unit) ()
+  (cast ((unit) (unit) (unit)) (proof_of_unit ())))

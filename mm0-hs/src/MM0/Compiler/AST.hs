@@ -1,143 +1,142 @@
-module MM0.Compiler.AST (module MM0.Compiler.AST,
-  AtDepType(..), SortData(..)) where
+-- | The surface syntax of MM0 and MM1 files.
+module MM0.Compiler.AST where
 
-import qualified Data.Vector as V
+import qualified Data.ByteString as B
+import qualified Data.Set as S
 import qualified Data.Text as T
-import MM0.Kernel.Environment (SortData(..), DepType(..))
+import MM0.Compiler.Source
 
-type Offset = Int
-data AtPos a = AtPos Offset a
-type Range = (Offset, Offset)
-data Span a = Span Range a deriving Eq
+-- | An identifier or token, and where it was written.
+data Name = Name { nSpan :: !Span, nText :: !T.Text } deriving (Eq, Show)
 
-instance Functor AtPos where
-  fmap f (AtPos o a) = AtPos o (f a)
+data AST = AST {
+  astSource :: Source,
+  astStmts :: [Stmt],
+  astErrors :: [Diagnostic] }
 
-instance Show a => Show (AtPos a) where
-  showsPrec n = showsPrec n . unPos
+data Modifier = Pure | Strict | Provable | Free | Pub | Abstract | Local
+  deriving (Eq, Ord, Enum, Bounded)
 
-instance Functor Span where
-  fmap f (Span o a) = Span o (f a)
+instance Show Modifier where
+  show = \case
+    Pure -> "pure"
+    Strict -> "strict"
+    Provable -> "provable"
+    Free -> "free"
+    Pub -> "pub"
+    Abstract -> "abstract"
+    Local -> "local"
 
-instance Show a => Show (Span a) where
-  showsPrec n = showsPrec n . unSpan
+type Modifiers = S.Set Modifier
 
-textToRange :: Offset -> T.Text -> Range
-textToRange o t = (o, o + T.length t)
+-- | Modifiers as they are written before a keyword, with a trailing space.
+showModifiers :: Modifiers -> T.Text
+showModifiers = foldMap (T.pack . (++ " ") . show)
 
-unPos :: AtPos a -> a
-unPos (AtPos _ a) = a
+sortModifiers :: Modifiers
+sortModifiers = S.fromList [Pure, Strict, Provable, Free]
 
-unSpan :: Span a -> a
-unSpan (Span _ a) = a
-
-type AST = V.Vector (Span Stmt)
-
-data Visibility = Public | Abstract | Local | VisDefault deriving (Eq)
 data DeclKind = DKTerm | DKAxiom | DKTheorem | DKDef deriving (Eq)
-instance Show DeclKind where
-  show DKTerm = "term"
-  show DKAxiom = "axiom"
-  show DKTheorem = "theorem"
-  show DKDef = "def"
 
-data Stmt =
-    Sort Offset T.Text SortData
-  | Decl Visibility DeclKind Offset T.Text
-      [Binder] (Maybe [Type]) (Maybe AtLisp)
-  | Theorems [Binder] [AtLisp]
-  | Notation Notation
-  | Inout Inout
-  | Annot AtLisp (Span Stmt)
-  | Do [AtLisp]
-  | Import (Span T.Text)
+allowedVisibility :: DeclKind -> Modifiers -> Bool
+allowedVisibility k mods = S.null mods || case k of
+  DKDef -> mods `elem` (S.singleton <$> [Abstract, Local])
+  DKTheorem -> mods == S.singleton Pub
+  _ -> False
 
-data Notation =
-    Delimiter [Char] (Maybe [Char])
-  | Prefix Offset T.Text Const Prec
-  | Infix Bool Offset T.Text Const Prec
-  | Coercion Offset T.Text T.Text T.Text
-  | NNotation Offset T.Text [Binder] (Maybe Type) [AtPos Literal] (Maybe (Prec, Bool))
+data Stmt = Stmt { stSpan :: !Span, stKind :: StmtKind }
 
-data Literal = NConst Const Prec | NVar T.Text
+data StmtKind =
+    Sort Name Modifiers
+  | Decl Decl
+  | Delimiter B.ByteString B.ByteString
+  | SimpleNota SimpleNota
+  | Coercion Name Name Name
+  | Notation GenNota
+  | Output Name [SExpr]
+  | Input Name [SExpr]
+  | Annot SExpr Stmt
+  | DocComment T.Text Stmt
+  | Do [SExpr]
+  | Import Span B.ByteString
 
-data Const = Const {cOffs :: Offset, cToken :: T.Text}
-data Prec = Prec Int | PrecMax deriving (Eq)
+data Decl = MkDecl {
+  dMods :: Modifiers,
+  dKind :: DeclKind,
+  dName :: Name,
+  dBinders :: [Binder],
+  dType :: Maybe Type,
+  dValue :: Maybe SExpr }
+
+data LocalKind = LBound | LReg | LDummy | LAnon deriving (Eq)
+
+isBoundLocal :: LocalKind -> Bool
+isBoundLocal k = k == LBound || k == LDummy
+
+data Binder = Binder {
+  bSpan :: !Span,
+  bLocal :: Maybe Name,
+  bKind :: LocalKind,
+  bType :: Maybe Type }
+
+-- | The position of the name of a binder, or the whole binder if it has none.
+binderSpan :: Binder -> Span
+binderSpan b = maybe (bSpan b) nSpan (bLocal b)
+
+data Type = TDep AtDepType | TFormula Formula
+data AtDepType = AtDepType { tSort :: Name, tDeps :: [Name] }
+
+typeSpan :: Type -> Span
+typeSpan (TFormula f) = f
+typeSpan (TDep (AtDepType s ds)) = Span (spStart (nSpan s)) (spEnd (nSpan (last (s : ds))))
+
+-- | A formula, including the dollar signs. It is parsed during elaboration.
+type Formula = Span
+
+data Prec = Prec !Int | PrecMax deriving (Eq, Ord)
 
 instance Show Prec where
   show (Prec n) = show n
   show PrecMax = "max"
 
-instance Ord Prec where
-  _ <= PrecMax = True
-  PrecMax <= _ = False
-  Prec m <= Prec n = m <= n
+-- | A constant in a notation, with the position of the formula it was written in.
+data Const = Const { cFormula :: Formula, cToken :: Name }
 
-type InputKind = T.Text
-type OutputKind = T.Text
+data NotaKind = NKPrefix | NKInfix { nkRight :: Bool } deriving (Eq)
+data SimpleNota = MkSimpleNota NotaKind Name Const Prec
 
-data Inout =
-    Input InputKind [AtLisp]
-  | Output OutputKind [AtLisp]
+data Literal = LConst Const Prec | LVar Name
 
-data Local = LBound T.Text | LReg T.Text | LDummy T.Text | LAnon deriving (Show)
+data GenNota = GenNota {
+  gnName :: Name,
+  gnBinders :: [Binder],
+  gnType :: Maybe Type,
+  gnLits :: [Literal],
+  gnPrec :: Maybe (Prec, Bool) }
 
-data AtDepType = AtDepType (Span T.Text) [Span T.Text] deriving (Show)
+data SExpr = SExpr { seSpan :: !Span, seKind :: SExprKind }
 
-unDepType :: AtDepType -> DepType
-unDepType (AtDepType t ts) = DepType (unSpan t) (unSpan <$> ts)
+data SExprKind =
+    SAtom T.Text
+  | SList [SExpr]
+  | SDottedList [SExpr] SExpr
+  | SNumber Integer
+  | SString B.ByteString
+  | SBool Bool
+  | SDoc T.Text SExpr
+  | SUndef
+  | SFormula Formula
 
-data Formula = Formula Offset T.Text deriving (Show, Eq)
+-- | A parsed formula. Applications that come from notations have the token as their head.
+data QExpr = QExpr { qSpan :: !Span, qKind :: QExprKind }
+data QExprKind =
+    QIdent Name [QExpr]
+  | QApp Span T.Text [QExpr]
+  | QUnquote SExpr
 
-data Type = TType AtDepType | TFormula Formula deriving (Show)
-
-tyOffset :: Type -> Offset
-tyOffset (TType (AtDepType (Span (o, _) _) _)) = o
-tyOffset (TFormula (Formula o _)) = o
-
-data Binder = Binder Range Local (Maybe Type) deriving (Show)
-
-isLBound :: Local -> Bool
-isLBound (LBound _) = True
-isLBound _ = False
-
-isLCurly :: Local -> Bool
-isLCurly (LBound _) = True
-isLCurly (LDummy _) = True
-isLCurly _ = False
-
-localName :: Local -> Maybe T.Text
-localName (LBound v) = Just v
-localName (LReg v) = Just v
-localName (LDummy v) = Just v
-localName LAnon = Nothing
-
-type AtLisp = Span LispAST
-data LispAST =
-    AAtom Bool T.Text
-  | AList [AtLisp]
-  | ADottedList AtLisp [AtLisp] AtLisp
-  | ANumber Integer
-  | AString T.Text
-  | ABool Bool
-  | AFormula Formula
-  deriving Eq
-
-instance Show LispAST where
-  showsPrec _ (AAtom _ e) = (T.unpack e ++)
-  showsPrec _ (AList [Span _ (AAtom _ "quote"), e]) = ('\'' :) . shows e
-  showsPrec _ (AList [Span _ (AAtom _ "unquote"), e]) = (',' :) . shows e
-  showsPrec _ (AList ls) = ('(' :) . f ls . (')' :) where
-    f [] = id
-    f [e] = shows e
-    f (e : es) = shows e . (' ' :) . f es
-  showsPrec _ (ADottedList l ls e') =
-    ('(' :) . flip (foldr (\e -> shows e . (' ' :))) (l : ls) .
-    (". " ++) . shows e' . (')' :)
-  showsPrec _ (ANumber n) = shows n
-  showsPrec _ (AString s) = shows s
-  showsPrec _ (ABool True) = ("#t" ++)
-  showsPrec _ (ABool False) = ("#f" ++)
-  showsPrec _ (AFormula (Formula _ f)) = ('$' :) . (T.unpack f ++) . ('$' :)
-
-data QExpr = QApp (Span T.Text) [QExpr] | QUnquote AtLisp deriving (Show)
+-- | All statements, including those nested in annotations and doc comments.
+nested :: Stmt -> [Stmt]
+nested s = s : case stKind s of
+  Annot _ s' -> nested s'
+  DocComment _ s' -> nested s'
+  _ -> []

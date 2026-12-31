@@ -1,10 +1,10 @@
 module MM0.Kernel.Verifier (verify) where
 import Control.Monad
 
+import Data.Semigroup (Endo(..))
 import Control.Monad.Except
 import Control.Monad.RWS.Strict
 import Data.Word
-import Data.List
 import Data.Bits
 import Data.Char
 import Data.Default
@@ -69,6 +69,102 @@ checkNotStrict g t = do
   sd <- fromJustError "sort not found" (vSorts g M.!? t)
   guardError ("cannot bind variable; sort " ++ show t ++ " is strict") (not (sStrict sd))
 
+-- Declaration matching is alpha-equivalent: binder names are not significant,
+-- but occurrences of a binder must refer to the same positional binder on both
+-- sides. In particular, an anonymous specification binder can be instantiated
+-- by a named proof binder without making that binder usable in the statement.
+data AlphaMap = AlphaMap {
+  alphaForward :: M.Map VarName VarName,
+  alphaReverse :: M.Map VarName VarName }
+
+emptyAlpha :: AlphaMap
+emptyAlpha = AlphaMap M.empty M.empty
+
+alphaBind :: AlphaMap -> VarName -> VarName -> Either String AlphaMap
+alphaBind a proofName specName
+  | proofName /= "_" && M.member proofName (alphaForward a) = throwError $
+      "duplicate variable in proof declaration: " ++ show proofName
+  | specName /= "_" && M.member specName (alphaReverse a) = throwError $
+      "duplicate variable in specification declaration: " ++ show specName
+  | otherwise = return $ a {
+      alphaForward = if proofName == "_" then alphaForward a
+        else M.insert proofName specName (alphaForward a),
+      alphaReverse = if specName == "_" then alphaReverse a
+        else M.insert specName proofName (alphaReverse a) }
+
+alphaVar :: AlphaMap -> VarName -> Either String VarName
+alphaVar a v
+  | v == "_" = throwError "anonymous variable cannot be referenced"
+  | otherwise = case M.lookup v (alphaForward a) of
+      Nothing -> throwError ("unknown variable in proof declaration: " ++ show v)
+      Just v' | v' == "_" -> throwError "anonymous variable cannot be referenced"
+      Just v' -> return v'
+
+alphaDepType :: AlphaMap -> DepType -> Either String DepType
+alphaDepType m (DepType s vs) = DepType s <$> mapM (alphaVar m) vs
+
+alphaSExpr :: AlphaMap -> SExpr -> Either String SExpr
+alphaSExpr m (SVar v) = SVar <$> alphaVar m v
+alphaSExpr m (App t es) = App t <$> mapM (alphaSExpr m) es
+
+alphaBinders :: AlphaMap -> [PBinder] -> [PBinder] -> Either String AlphaMap
+alphaBinders m [] [] = return m
+alphaBinders m (p : ps) (s : ss) = do
+  case (p, s) of
+    (PBound _ psort, PBound _ ssort) ->
+      guardError "bound variable sort does not match" (psort == ssort)
+    (PReg _ pty, PReg _ sty) -> do
+      pty' <- alphaDepType m pty
+      guardError "regular variable type does not match" (pty' == sty)
+    _ -> throwError "binder kind does not match"
+  m' <- alphaBind m (binderName p) (binderName s)
+  alphaBinders m' ps ss
+alphaBinders _ _ _ = throwError "binder count does not match"
+
+alphaDummies :: AlphaMap -> [(VarName, Sort)] -> [(VarName, Sort)] ->
+  Either String AlphaMap
+alphaDummies m [] [] = return m
+alphaDummies m ((pn, ps) : pds) ((sn, ss) : sds) = do
+  guardError "dummy variable sort does not match" (ps == ss)
+  m' <- alphaBind m pn sn
+  alphaDummies m' pds sds
+alphaDummies _ _ _ = throwError "dummy variable count does not match"
+
+alphaTermDecl :: [PBinder] -> DepType -> [PBinder] -> DepType -> Either String ()
+alphaTermDecl pargs pret sargs sret = do
+  m <- alphaBinders emptyAlpha pargs sargs
+  pret' <- alphaDepType m pret
+  guardError "term declaration does not match" (pret' == sret)
+
+alphaAxiomDecl :: [PBinder] -> [SExpr] -> SExpr ->
+  [PBinder] -> [SExpr] -> SExpr -> Either String ()
+alphaAxiomDecl pargs phs pret sargs shs sret = do
+  m <- alphaBinders emptyAlpha pargs sargs
+  phs' <- mapM (alphaSExpr m) phs
+  pret' <- alphaSExpr m pret
+  guardError "axiom declaration does not match" (phs' == shs && pret' == sret)
+
+alphaDefDecl :: [PBinder] -> DepType -> [(VarName, Sort)] -> SExpr ->
+  [PBinder] -> DepType -> Maybe ([(VarName, Sort)], SExpr) -> Either String ()
+alphaDefDecl pargs pret pds pval sargs sret sdef = do
+  m <- alphaBinders emptyAlpha pargs sargs
+  pret' <- alphaDepType m pret
+  guardError "definition declaration does not match" (pret' == sret)
+  case sdef of
+    Nothing -> return ()
+    Just (sds, sval) -> do
+      m' <- alphaDummies m pds sds
+      pval' <- alphaSExpr m' pval
+      guardError "definition body does not match" (pval' == sval)
+
+alphaThmDecl :: [PBinder] -> [(VarName, SExpr)] -> SExpr ->
+  [PBinder] -> [SExpr] -> SExpr -> Either String ()
+alphaThmDecl pargs phyps pret sargs shs sret = do
+  m <- alphaBinders emptyAlpha pargs sargs
+  phs' <- mapM (alphaSExpr m . snd) phyps
+  pret' <- alphaSExpr m pret
+  guardError "theorem declaration does not match" (phs' == shs && pret' == sret)
+
 verify :: B.ByteString -> Environment -> [WCStmt] -> Either String (Q.Seq B.ByteString)
 verify spectxt env = \p -> snd <$> runGVerifyM (mapM_ (\(WC _ s) -> verifyCmd s) p) env where
 
@@ -78,13 +174,14 @@ verify spectxt env = \p -> snd <$> runGVerifyM (mapM_ (\(WC _ s) -> verifyCmd s)
       modify $ \g -> g {vSorts = M.insert x sd (vSorts g)}
     e -> throwError ("incorrect step 'sort " ++ T.unpack x ++ "', found " ++ show e)
   verifyCmd (StmtTerm x args ty) = step >>= \case
-    SDecl x' (DTerm args' ty') | x == x' && args == args' && ty == ty' ->
+    SDecl x' (DTerm args' ty') | x == x' -> do
+      lift $ alphaTermDecl args ty args' ty'
       modify $ \g -> g {vTerms =
         M.insert x (VTermData args ty Nothing) (vTerms g)}
     e -> throwError ("incorrect step 'term " ++ T.unpack x ++ "', found " ++ show e)
   verifyCmd (StmtAxiom x args hs ret) = step >>= \case
-    SDecl x' (DAxiom args' hs' ret')
-      | x == x' && args == args' && hs == hs' && ret == ret' ->
+    SDecl x' (DAxiom args' hs' ret') | x == x' -> do
+      lift $ alphaAxiomDecl args hs ret args' hs' ret'
       modify $ \g -> g {vThms =
         M.insert x (VThmData args hs ret) (vThms g)}
     e -> throwError ("incorrect step 'axiom " ++ T.unpack x ++ "', found " ++ show e)
@@ -93,10 +190,7 @@ verify spectxt env = \p -> snd <$> runGVerifyM (mapM_ (\(WC _ s) -> verifyCmd s)
     report () $ withContext x $ lift $ checkDef g vs ret ds defn
     when st $ withContext x $ step >>= \case
       SDecl x' (DDef vs' ret' o) | x == x' ->
-        guardError "def does not match declaration" $
-          vs == vs' && ret == ret' && case o of
-            Nothing -> True
-            Just (ds', defn') -> M.toList (M.fromList ds) == ds' && defn == defn'
+        lift $ alphaDefDecl vs ret ds defn vs' ret' o
       e -> throwError ("incorrect def step, found " ++ show e)
     modify $ \g' -> g' {vTerms =
       M.insert x (VTermData vs ret (Just (ds, defn))) (vTerms g')}
@@ -105,8 +199,7 @@ verify spectxt env = \p -> snd <$> runGVerifyM (mapM_ (\(WC _ s) -> verifyCmd s)
     report () $ withContext x $ lift $ checkThm g vs hs ret ds pf
     when st $ withContext x $ step >>= \case
       SThm x' vs' hs' ret' | x == x' ->
-        guardError "theorem does not match declaration" $
-          vs == vs' && (snd <$> hs) == hs' && ret == ret'
+        lift $ alphaThmDecl vs hs ret vs' hs' ret'
       e -> throwError ("incorrect theorem step, found " ++ show e)
     modify $ \g' -> g' {vThms =
       M.insert x (VThmData vs (snd <$> hs) ret) (vThms g')}

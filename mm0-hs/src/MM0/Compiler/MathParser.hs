@@ -1,159 +1,147 @@
-module MM0.Compiler.MathParser (parseMath, QExpr(..)) where
+-- | The parser for formulas, which depends on the notations in the environment.
+module MM0.Compiler.MathParser (parseFormula, appPrec) where
 
 import Control.Monad
-import Control.Monad.State
-import Control.Monad.Reader
-import Data.Maybe
+import Data.Function (fix)
 import qualified Data.HashMap.Strict as H
 import qualified Data.IntMap as I
+import qualified Data.Set as S
 import qualified Data.Text as T
-import Text.Megaparsec hiding (runParser, unPos)
-import Text.Megaparsec.Internal (ParsecT(..))
 import MM0.Compiler.AST
-import MM0.Compiler.Env hiding (try)
-import MM0.Compiler.Parser (Parser, runParser, identStart, identRest, lispVal)
-import MM0.FrontEnd.MathParser (appPrec)
-import MM0.Util
+import MM0.Compiler.Env hiding (Decl, Sort)
+import MM0.Compiler.Parser
+import MM0.Compiler.Source
 
-type MathParser = ReaderT ParserEnv Parser
+-- | The precedence of function application.
+appPrec :: Prec
+appPrec = Prec 1024
 
-parseMath :: Formula -> ElabM QExpr
-parseMath (Formula o fmla) = do
-  pe <- gets ePE
-  let p = takeWhileP Nothing isSpace *> parseExpr (Prec 0) <* (eof <?> "'$'")
-      (errs, _, res) = runParser (runReaderT p pe) "" o fmla
-  mode <- gets eReportMode
-  fp <- asks efName
-  mapM_ (reportErr' . toElabError mode fp) errs
-  r <- fromJust' res
-  modify $ \env -> env {eParsedFmlas = I.insert o r (eParsedFmlas env)}
-  return r
+-- | A parsed expression, its precedence, and if it was in parentheses, the precedence inside.
+data Parsed = Parsed { pExpr :: QExpr, pPrec :: Prec, _pInner :: Maybe Prec }
 
-isSpace :: Char -> Bool
-isSpace c = c == ' ' || c == '\n'
+-- | Parse a formula, and also return warnings.
+parseFormula :: Bool -> Bool -> ParserEnv -> Source -> Formula -> (Either Diagnostic QExpr, [Diagnostic])
+parseFormula mm0Mode checkParens pe src f = runParserAt src (spStart f + 1) $ do
+  ws
+  e <- pExpr <$> expr (Prec 0)
+  token >>= mapM_ (`failAt` "expected '$'")
+  return e
+  where
+  ws = peek >>= \case
+    Just c | isSpace c -> advance 1 >> ws
+    Just '-' | not mm0Mode -> peekAt 1 >>= \c -> when (c == Just '-') $ do
+      advance 2
+      fix $ \loop -> peek >>= \c' -> when (c' `notElem` [Nothing, Just '\n', Just '$']) $ advance 1 >> loop
+      ws
+    _ -> return ()
 
-unquote :: MathParser QExpr
-unquote = do
-  try (single ',' >> notFollowedBy (satisfy isSpace))
-  lift $ QUnquote <$> lispVal
+  -- Parse a token, or return Nothing at the end of the formula.
+  token = do
+    start <- position
+    let done skip = do
+          end <- position
+          Just (Span start end) <$ when skip ws
+        go = peek >>= \mc -> position >>= \i -> case mc of
+          Nothing -> return Nothing
+          Just c
+            | S.member c (peDelimsR pe) && i /= start -> done True
+            | S.member c (peDelimsL pe) -> advance 1 >> done True
+            | c == '$' -> if i == start then return Nothing else done False
+            | isSpace c -> done True
+            | otherwise -> advance 1 >> go
+    go
 
-token1 :: MathParser (Span T.Text)
-token1 = ReaderT $ \pe -> ParsecT $ \s@(State t o pst) cok _ _ eerr ->
-  let
-    unspace t' o' = State t2 (o'+T.length t1) where
-      (t1, t2) = T.span isSpace t'
-    go t' i = case T.uncons t' of
-      Nothing | i == 0 ->
-                eerr (TrivialError (o+i) (pure EndOfInput) mempty) s
-              | otherwise ->
-                cok (Span (o, o+i) (T.take i t)) (State t' (o+i) pst) mempty
-      Just (c, t2) -> case delimVal (pDelims pe) c of
-        0 -> go t2 (i+1)
-        4 | i == 0 ->
-            eerr (TrivialError o (Just (Tokens (pure c))) mempty) s
-          | otherwise ->
-            cok (Span (o, o+i) (T.take i t)) (unspace t2 (o+i+1) pst) mempty
-        d | isRightDelim d && i /= 0 ->
-            cok (Span (o, o+i) (T.take i t)) (unspace t' (o+i) pst) mempty
-          | isLeftDelim d ->
-            cok (Span (o, o+i+1) (T.take (i+1) t)) (unspace t2 (o+i+1) pst) mempty
-          | otherwise -> go t2 (i+1)
-  in go t 0
+  peekToken = lookahead $ (,) <$> token <*> position
 
-setErrorOffset :: Offset -> ParseError s e -> ParseError s e
-setErrorOffset o (TrivialError _ u p) = TrivialError o u p
-setErrorOffset o (FancyError _ x) = FancyError o x
+  literals end args [] = return (end, args)
+  literals _ args (lit : lits) = case lit of
+    VarLit i q -> do
+      e <- pExpr <$> expr q
+      literals (spEnd (qSpan e)) (I.insert i e args) lits
+    ConstLit c -> do
+      let msg = "expecting '" <> c <> "'"
+      tk <- token >>= maybe (failHere msg) return
+      s <- spanText tk
+      when (s /= c) $ failAt tk msg
+      literals (spEnd tk) args lits
 
-tryAt :: Offset -> MathParser a -> MathParser a
-tryAt o (ReaderT p) = ReaderT $ \pe -> ParsecT $ \s cok _ eok eerr ->
-  let eerr' err _ = eerr (setErrorOffset o err) s
-  in unParser (p pe) s cok eerr' eok eerr'
+  prefix p = do
+    start <- position
+    c <- peek
+    c' <- peekAt 1
+    case c of
+      Just ',' | maybe True (\x -> not (isSpace x || x == '$')) c' -> do
+        advance 1
+        e <- sexpr
+        return $ Parsed (QExpr (Span start (spEnd (seSpan e))) (QUnquote e)) PrecMax Nothing
+      Just '(' -> do
+        advance 1 >> ws
+        Parsed e actual _ <- expr (Prec 0)
+        c2 <- peek
+        when (c2 /= Just ')') $ failHere "expecting ')'"
+        advance 1
+        end <- position
+        ws
+        return $ Parsed e {qSpan = Span start end} PrecMax (Just actual)
+      _ -> do
+        sp <- token >>= maybe (failHere "expecting expression") return
+        v <- spanText sp
+        let failed = failAt sp ("expecting prefix expression >= " <> T.pack (show p))
+        case H.lookup v (peConsts pe) of
+          Just (_, q)
+            | q >= p, Just info <- H.lookup v (pePrefixes pe) -> do
+              (end, args) <- literals (spEnd sp) I.empty (niLits info)
+              return $ Parsed (QExpr (Span start end) (QApp sp (niTerm info) (I.elems args))) q Nothing
+            | otherwise -> failed
+          Nothing
+            | maybe False identStart c && T.all identRest v -> do
+              args <- if p <= appPrec then arguments else return []
+              let end = if null args then spEnd sp else spEnd (qSpan (last args))
+              return $ Parsed (QExpr (Span start end) (QIdent (Name sp v) args))
+                (if null args then PrecMax else appPrec) Nothing
+            | otherwise -> failed
 
-tkSatisfy :: (T.Text -> Bool) -> MathParser (Span T.Text)
-tkSatisfy p = try $ do
-  at@(Span _ t) <- token1
-  guard (p t)
-  return at
+  arguments = do
+    i <- position
+    optional' (pExpr <$> expr PrecMax) >>= \case
+      Just e -> (e :) <$> arguments
+      Nothing -> [] <$ setPosition i
 
-tk :: T.Text -> MathParser ()
-tk t = label (T.unpack t) $ void $ tkSatisfy (== t)
+  checkParen p (Parsed e _ (Just actual)) | checkParens && p <= actual =
+    warning (qSpan e) "unnecessary parentheses"
+  checkParen _ _ = return ()
 
-checkPrec :: Prec -> Bool -> T.Text -> MathParser Prec
-checkPrec p r v = do
-  (_, q) <- asks (H.lookup v . pPrec) >>= fromMaybeM
-  guard (if r then q >= p else q > p)
-  return q
+  infixToken tk = do
+    s <- spanText tk
+    return $ (,) <$> (snd <$> H.lookup s (peConsts pe)) <*> H.lookup s (peInfixes pe)
 
-parseLiterals :: [PLiteral] -> MathParser [QExpr]
-parseLiterals = go I.empty where
-  go :: I.IntMap QExpr -> [PLiteral] -> MathParser [QExpr]
-  go m [] = return (I.elems m)
-  go m (PConst t : lits) = tk t >> go m lits
-  go m (PVar n p : lits) = do
-    e <- parseExpr p
-    go (I.insert n e m) lits
+  -- Parse the rest of an expression, given its left hand side.
+  lhs p l = peekToken >>= lhs' p l
+  lhs' p l (mtk, next) = maybe (return Nothing) infixToken mtk >>= \case
+    Just (p1, info) | p1 >= p, Just tk <- mtk, VarLit i q : _ : lits <- niLits info -> do
+      setPosition next
+      checkParen q l
+      let start = spStart (qSpan (pExpr l))
+          args = I.singleton i (pExpr l)
+          finish end args' tok = lhs' p
+            (Parsed (QExpr (Span start end) (QApp tk (niTerm info) (I.elems args'))) (min (pPrec l) p1) Nothing) tok
+      case lits of
+        [] -> peekToken >>= finish (spEnd tk) args
+        _ | VarLit j q' <- last lits -> do
+          (_, args') <- literals 0 args (init lits)
+          (r, tok) <- prefix q' >>= rhs p1
+          checkParen q' r
+          finish (spEnd (qSpan (pExpr r))) (I.insert j (pExpr r) args') tok
+        _ -> do
+          (end, args') <- literals (spEnd tk) args lits
+          peekToken >>= finish end args'
+    _ -> return l
 
-parseLiterals' :: Int -> QExpr -> [PLiteral] ->
-  MathParser (I.IntMap QExpr, Int, QExpr)
-parseLiterals' n1 = go . I.singleton n1 where
-  go :: I.IntMap QExpr -> [PLiteral] -> MathParser (I.IntMap QExpr, Int, QExpr)
-  go _ [] = error "bad literals"
-  go m [PVar n p] = (m,n,) <$> parsePrefix p
-  go m (PConst t : lits) = tk t >> go m lits
-  go m (PVar n p : lits) = do
-    e <- parseExpr p
-    go (I.insert n e m) lits
+  -- Extend the last argument of an infix operator with operators that bind more tightly.
+  rhs p1 r = peekToken >>= \tok@(mtk, _) -> maybe (return Nothing) infixToken mtk >>= \case
+    Just (q, info) | if niRassoc info == Just True then q >= p1 else q > p1 -> lhs q r >>= rhs p1
+    _ -> return (r, tok)
 
-isIdent :: T.Text -> Bool
-isIdent t = case T.uncons t of
-  Nothing -> False
-  Just (c, t') -> identStart c && T.all identRest t'
-
-parsePrefix :: Prec -> MathParser QExpr
-parsePrefix p =
-  unquote <|>
-  (tk "(" *> parseExpr (Prec 0) <* tk ")") <|>
-  try (do {
-    Span o@(o1, _) v <- token1;
-    ((do
-      NotaInfo _ x (_, lits) _ <- tryAt o1 (checkPrec p True v >>
-        asks (H.lookup v . pPrefixes) >>= fromMaybeM)
-      QApp (Span o x) <$> parseLiterals lits)
-      <?> ("prefix >= " ++ show p)) <|>
-    ((do
-      tryAt o1 (do
-        guard (isIdent v)
-        asks (not . H.member v . pPrec) >>= guard)
-      QApp (Span o v) <$>
-        if p <= Prec appPrec && v /= "_" then
-          many (parsePrefix PrecMax)
-        else return [])
-      <?> "identifier") })
-
-getLhs :: Prec -> QExpr -> MathParser QExpr
-getLhs p lhs =
-  ((do
-    Span o v <- lookAhead token1
-    q <- checkPrec p True v
-    NotaInfo _ x (llit, lits) _ <- asks (H.lookup v . pInfixes) >>= fromMaybeM
-    let (i, _) = fromJust llit
-    _ <- token1
-    (m, n, e) <- parseLiterals' i lhs lits
-    rhs <- getRhs q e
-    let args = I.elems (I.insert n rhs m)
-    getLhs p (QApp (Span o x) args))
-    <?> ("infix >= " ++ show p)) <|>
-  return lhs
-
-getRhs :: Prec -> QExpr -> MathParser QExpr
-getRhs p rhs =
-  (do
-    Span _ v <- lookAhead token1
-    NotaInfo _ _ _ (Just r) <- asks (H.lookup v . pInfixes) >>= fromMaybeM
-    (do q <- checkPrec p r v
-        getLhs q rhs >>= getRhs p)
-      <?> ("infix " ++ (if r then ">= " else "> ") ++ show p)) <|>
-  return rhs
-
-parseExpr :: Prec -> MathParser QExpr
-parseExpr p = parsePrefix p >>= getLhs p
+  expr p = do
+    e <- prefix p >>= lhs p
+    e <$ checkParen p e

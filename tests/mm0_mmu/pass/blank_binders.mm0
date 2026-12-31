@@ -1,0 +1,8 @@
+-- Multiple anonymous binders are valid when each occurrence is explicit.
+provable sort wff;
+term unit: wff;
+
+axiom proof_of_unit: $ unit $;
+axiom cast (_ _ b: wff): $ b $ > $ b $;
+
+theorem unit_again: $ unit $;

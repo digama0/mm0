@@ -1,9 +1,9 @@
 module MM0.HOL.ToHol where
 
+import Data.Semigroup (Endo(..))
 import Control.Monad.RWS.Strict hiding (local, asks)
 import Control.Monad.Trans.Reader
 import Data.Maybe
-import Data.Foldable
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
 import MM0.HOL.Types
@@ -170,8 +170,8 @@ substSExpr g subst = substSExpr' where
   substApp (DepType _ ts) = go M.empty where
     go :: M.Map VarName (Ident, Sort) -> [PBinder] -> [SExpr] -> ([SLam], [Ident])
     go m [] [] = ([], fst . (m M.!) <$> ts)
-    go m (PBound x t : bis) (SVar v : es) =
-      let LVar z = subst M.! v in go (M.insert x (z, t) m) bis es
+    go m (PBound x t : bis) (SVar v : es)
+      | LVar z <- subst M.! v = go (M.insert x (z, t) m) bis es
     go _ (PBound _ _ : _) (_ : _) = error "bad proof"
     go m (PReg _ (DepType _ ts') : bis) (e : es) =
       mapFst (SLam ((m M.!) <$> ts') (substSExpr' e) :) (go m bis es)
@@ -261,7 +261,10 @@ trProof g = trProof' where
   trConv sym (CUnfold t es _ c) = do
     let e' = App t es
     lvs <- asks psLVars
-    let t'@(HApp _ ts xs) = trExpr g lvs e'
+    let t' = trExpr g lvs e'
+        (ts, xs) = case t' of
+          HApp _ ts' xs' -> (ts', xs')
+          _ -> error "expected a term application"
     (s1, _, e2, c2, _, t2) <- trConv False c
     let s' = fvLTerm t' <> s1
     let c' = CTrans (CDef t ts xs) c2

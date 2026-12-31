@@ -5,6 +5,7 @@ import System.Exit
 import Control.Monad
 import Control.Monad.State
 import Control.Monad.RWS.Strict
+import Data.Semigroup (Endo(..))
 import Data.Foldable
 import Data.Maybe
 import Data.Either
@@ -25,7 +26,7 @@ import MM0.FromMM.Emancipate
 import MM0.FromMM.Closure
 import MM0.FromMM.FindBundled
 import MM0.Kernel.Environment (Ident, DepType(..), SExpr(..), PBinder(..),
-  VarName, TermName, ThmName, Comment, WithComment(..))
+  VarName, TermName, ThmName, Comment)
 import MM0.Kernel.Types as K
 import MM0.Compiler.Export (exportKP)
 import qualified MM0.FrontEnd.AST as A
@@ -247,12 +248,15 @@ mkThmBuilder _ rm n [] = Builder undefined $
   Right . uncurry (K.PThm n) . partitionEithers . reorder rm
 mkThmBuilder pa rm n ns = let m = M.fromList ns in
   Builder undefined $ \ps -> Right $
-    let vs = (\(Left (SVar v)) -> v) <$> reorder pa ps in
+    let vs = boundVar <$> reorder pa ps in
     if allUnique vs then
       uncurry (K.PThm n) $ partitionEithers $ reorder rm ps
     else
       let {bu = bundle vs; (t, rm') = m M.! bu} in
       uncurry (K.PThm t) $ partitionEithers $ reorder rm' ps
+  where
+  boundVar (Left (SVar v)) = v
+  boundVar _ = error "expected a bound variable"
 
 data SplitFrame = SplitFrame {
   _sfBound :: [A.Binder],

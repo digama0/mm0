@@ -1,0 +1,8 @@
+-- A public theorem and definition that use a local definition. This is only a warning.
+delimiter $ ( ) $;
+provable sort w;
+term t: w;
+axiom tt: $ t $;
+local def d: w = $ t $;
+pub theorem x: $ d $ = 'tt;
+def e: w = $ d $;

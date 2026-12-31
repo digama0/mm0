@@ -1,140 +1,81 @@
-{-# LANGUAGE ScopedTypeVariables, BangPatterns #-}
-{-# OPTIONS_GHC -Wno-unrecognised-pragmas #-}
-{-# HLINT ignore "Use sortOn" #-}
-module MM0.Compiler.PositionInfo (Lines, Spans, PosInfo(..), PIType(..),
-  getLines, offToPos, posToOff, toSpans, getPosInfo, markPosition) where
+-- | Finding out what is at a position in a file.
+module MM0.Compiler.PositionInfo (PosInfo(..), InfoKind(..), positionInfo) where
 
-import Control.Monad
-import Control.Monad.ST
-import Control.Monad.Trans.Class
-import Control.Monad.Trans.Reader
-import Data.Ord
-import Data.Vector.Algorithms.Intro
-import Data.Vector.Algorithms.Search
+import Data.List (find)
 import qualified Data.HashMap.Strict as H
-import qualified Data.IntMap as I
-import qualified Data.Vector as V
-import qualified Data.Vector.Mutable.Dynamic as VD
 import qualified Data.Text as T
 import MM0.Compiler.AST
-import MM0.Compiler.Env
-import MM0.Kernel.Environment (VarName)
+import MM0.Compiler.Env hiding (Decl, Literal, Sort)
+import MM0.Compiler.MathParser
+import MM0.Compiler.Source
 
-type Lines = V.Vector Offset
+data InfoKind =
+    SortInfo
+  | VarInfo Binder
+  | TermInfo
+  -- | An atom, which can refer to a lisp global, and if it is quoted also to a declaration.
+  | AtomInfo Bool
+  | FileInfo
 
-getLines :: T.Text -> Lines
-getLines t = runST $ do
-  v <- VD.new 0
-  let go '\n' !o = o + 1 <$ VD.pushBack v (o + 1)
-      go _ !o = return (o + 1)
-  _ <- T.foldl' (\m c -> m >>= go c) (return 0) t
-  VD.unsafeFreeze v
+data PosInfo = PosInfo { piSpan :: Span, piText :: T.Text, piKind :: InfoKind }
 
-binarySearch' :: (a -> Offset) -> V.Vector a -> Offset -> Int
-binarySearch' f larr o = runST $
-  V.unsafeThaw larr >>= binarySearchP (\a -> o < f a)
+type Vars = H.HashMap T.Text Binder
 
-offToPos :: Lines -> Offset -> (Int, Int)
-offToPos larr o = (line, col) where
-  !line = binarySearch' id larr o
-  !col = case line of
-    0 -> o
-    _ -> o - larr V.! (line - 1)
+-- | Get the thing at a position, and the statement that contains it.
+positionInfo :: Env -> AST -> Offset -> Maybe (Stmt, PosInfo)
+positionInfo env ast o = do
+  st <- find (contains . stSpan) (astStmts ast)
+  (st, ) <$> find (contains . piSpan) (statement env (astSource ast) st)
+  where contains (Span a b) = a <= o && o <= b
 
-posToOff :: Lines -> Int -> Int -> Offset
-posToOff _ 0 c = c
-posToOff larr l c = larr V.! (l - 1) + c
+-- | Everything that has information in a statement.
+statement :: Env -> Source -> Stmt -> [PosInfo]
+statement env src = go where
+  go st = case stKind st of
+    Sort _ _ -> []
+    Decl d -> binders H.empty (dBinders d) $ \vars ->
+      foldMap (type' vars) (dType d) ++ foldMap (lisp vars False) (dValue d)
+    Delimiter _ _ -> []
+    SimpleNota (MkSimpleNota _ x _ _) -> [info TermInfo x]
+    Coercion x s1 s2 -> [info TermInfo x, info SortInfo s1, info SortInfo s2]
+    Notation n -> info TermInfo (gnName n) : binders H.empty (gnBinders n) (\vars ->
+      foldMap (type' vars) (gnType n) ++ concat [variable vars x | LVar x <- gnLits n])
+    Output _ es -> concatMap (lisp H.empty False) es
+    Input _ es -> concatMap (lisp H.empty False) es
+    Annot e st' -> lisp H.empty False e ++ go st'
+    DocComment _ st' -> go st'
+    Do es -> concatMap (lisp H.empty False) es
+    Import sp path -> [PosInfo sp (decode path) FileInfo]
 
-data PIType = PISort | PIVar (Maybe Binder) | PITerm | PIAtom Bool (Maybe Binder) | PIFile
-data PosInfo = PosInfo T.Text PIType
+  info k (Name sp x) = PosInfo sp x k
+  variable vars x = [info (VarInfo b) x | Just b <- [H.lookup (nText x) vars]]
 
-type Spans = V.Vector (Span PosInfo)
-type MakeSpan s = ReaderT (H.HashMap VarName Binder) (ST s)
+  binders :: Vars -> [Binder] -> (Vars -> [PosInfo]) -> [PosInfo]
+  binders vars [] k = k vars
+  binders vars (b : bs) k = foldMap (\x -> [info (VarInfo b) x]) (bLocal b) ++
+    foldMap (type' vars) (bType b) ++
+    binders (maybe id (\x -> H.insert (nText x) b) (bLocal b) vars) bs k
 
-toSpans :: Env -> Span Stmt -> Spans
-toSpans env = \st -> runST $ do
-  v <- VD.new 0
-  toSpans' v st
-  mv <- VD.unsafeFreeze v >>= V.unsafeThaw
-  sortBy (comparing (\(Span o _) -> fst o)) mv
-  V.unsafeFreeze mv
-  where
+  type' vars = \case
+    TDep (AtDepType s ds) -> info SortInfo s : concatMap (variable vars) ds
+    TFormula f -> formula vars f
 
-  toSpans' :: forall s. VD.STVector s (Span PosInfo) -> Span Stmt -> ST s ()
-  toSpans' vec = \(Span _ st) -> runReaderT (stmt st) H.empty where
+  formula vars f = foldMap (expr vars) (fst (parseFormula False False (eParser env) src f))
 
-    push' :: Range -> T.Text -> PIType -> MakeSpan s ()
-    push' o t i = lift $ VD.pushBack vec (Span o (PosInfo t i))
+  expr vars (QExpr sp e) = case e of
+    QIdent x es -> head' (nSpan x) (nText x) ++ concatMap (expr vars) es
+    QApp hd x es -> head' hd x ++ concatMap (expr vars) es
+    QUnquote e' -> lisp vars False e'
+    where head' hd x = atom vars True (if spanLen hd == 0 then sp else hd) x
 
-    push :: Offset -> T.Text -> PIType -> MakeSpan s ()
-    push o t = push' (o, o + T.length t) t
+  atom vars quoted sp x = [PosInfo sp x (maybe (AtomInfo quoted) VarInfo (H.lookup x vars))]
 
-    pushVar :: Offset -> T.Text -> MakeSpan s ()
-    pushVar o t = asks (H.lookup t) >>= push o t . PIVar
-
-    stmt :: Stmt -> MakeSpan s ()
-    stmt (Decl _ _ _ _ bis ty val) =
-      withBinders bis (mapM_ (mapM_ typ) ty >> mapM_ (atLisp False) val)
-    stmt (Theorems bis val) = withBinders bis (mapM_ (atLisp False) val)
-    stmt (Notation (Delimiter _ _)) = return ()
-    stmt (Notation (Prefix o t _ _)) = push o t PITerm
-    stmt (Notation (Infix _ o t _ _)) = push o t PITerm
-    stmt (Notation (Coercion o t _ _)) = push o t PITerm
-    stmt (Notation (NNotation o t bis ty lits _)) = push o t PITerm >>
-      withBinders bis (mapM_ typ ty >> mapM_ atLit lits)
-    stmt (Inout (Input _ vals)) = mapM_ (atLisp False) vals
-    stmt (Inout (Output _ vals)) = mapM_ (atLisp False) vals
-    stmt (Annot anno (Span _ st)) = atLisp False anno >> stmt st
-    stmt (Do val) = mapM_ (atLisp False) val
-    stmt (Import (Span o t)) = push' o t PIFile
-    stmt Sort {} = return ()
-
-    withBinders :: [Binder] -> MakeSpan s () -> MakeSpan s ()
-    withBinders [] m = m
-    withBinders (bi@(Binder o l ty) : bis) m = do
-      forM_ (localName l) $ \n -> push' o n (PIVar (Just bi))
-      mapM_ typ ty
-      local (maybe id (`H.insert` bi) (localName l)) (withBinders bis m)
-
-    typ :: Type -> MakeSpan s ()
-    typ (TType (AtDepType (Span o t) vs)) = do
-      push' o t PISort
-      forM_ vs $ \(Span (o', _) v) -> pushVar o' v
-    typ (TFormula f) = formula f
-
-    formula :: Formula -> MakeSpan s ()
-    formula (Formula o _) = mapM_ qExpr (I.lookup o (eParsedFmlas env))
-
-    atLit :: AtPos Literal -> MakeSpan s ()
-    atLit (AtPos _ (NConst _ _)) = return ()
-    atLit (AtPos o (NVar v)) = pushVar o v
-
-    atLisp :: Bool -> AtLisp -> MakeSpan s ()
-    atLisp q (Span o (AAtom _ t)) = asks (H.lookup t) >>= push' o t . PIAtom q
-    atLisp _ (Span _ (AList (Span _ (AAtom _ "quote") : es))) = mapM_ (atLisp True) es
-    atLisp _ (Span _ (AList (Span _ (AAtom _ "unquote") : es))) = mapM_ (atLisp False) es
-    atLisp q (Span _ (AList es)) = mapM_ (atLisp q) es
-    atLisp q (Span _ (ADottedList l es r)) = atLisp q l >> mapM_ (atLisp q) es >> atLisp q r
-    atLisp _ (Span _ (AFormula f)) = formula f
-    atLisp _ (Span _ _) = return ()
-
-    qExpr :: QExpr -> MakeSpan s ()
-    qExpr (QApp (Span o t) es) =
-      asks (H.lookup t) >>= push' o t . PIAtom True >> mapM_ qExpr es
-    qExpr (QUnquote e) = atLisp False e
-
-getPosInfo :: AST -> V.Vector Spans -> Offset -> Maybe (Span Stmt, Span PosInfo)
-getPosInfo ast spans o =
-  case binarySearch' (\(Span i _) -> fst i) ast o of
-    0 -> Nothing
-    n -> let ss = spans V.! (n - 1) in
-      case binarySearch' (\(Span i _) -> fst i) ss o of
-        0 -> Nothing
-        m -> let s@(Span i _) = ss V.! (m - 1) in
-          if o <= snd i then Just (ast V.! (n - 1), s) else Nothing
-
-markPosition :: Offset -> AST -> Maybe AST
-markPosition o ast =
-  case binarySearch' (\(Span i _) -> fst i) ast o of
-    0 -> Nothing
-    _ -> Just ast -- TODO
+  lisp vars quoted (SExpr sp e) = case e of
+    SAtom x -> atom vars quoted sp x
+    SList [SExpr _ (SAtom "quote"), e'] -> lisp vars True e'
+    SList [SExpr _ (SAtom "unquote"), e'] -> lisp vars False e'
+    SList es -> concatMap (lisp vars quoted) es
+    SDottedList es r -> concatMap (lisp vars quoted) (es ++ [r])
+    SDoc _ e' -> lisp vars quoted e'
+    SFormula f -> formula vars f
+    _ -> []
