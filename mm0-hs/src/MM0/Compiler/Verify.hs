@@ -4,6 +4,7 @@ module MM0.Compiler.Verify (VerifyError(..), verifyMessage, verifyDecl) where
 import Control.Exception
 import Control.Monad
 import Data.Bits
+import Data.Foldable (fold)
 import qualified Data.HashMap.Strict as H
 import Data.IORef
 import qualified Data.Set as S
@@ -36,7 +37,9 @@ failWith = throwIO . VerifyError
 check :: Bool -> T.Text -> IO ()
 check b msg = unless b $ failWith msg
 
-verifyDecl :: Env -> Pretty -> Decl -> IO (Either VerifyError ())
+-- | Check a declaration that was not added to the environment yet. Expressions are only shown in
+-- errors if there is a way to print them.
+verifyDecl :: Env -> Maybe Pretty -> Decl -> IO (Either VerifyError ())
 verifyDecl env p = try . \case
   TermD t -> verifyTerm env t
   ThmD t -> verifyThm env p t
@@ -93,7 +96,7 @@ checkExpr env _ dummies types = go where
       Just ref -> ExprType s True <$> checkDummy env ref a s
     EApp t es -> do
       td <- termNamed env t
-      check (length es == length (tArgs td)) "Expression or proof store has structural issues"
+      check (length es == length (tArgs td)) badStructure
       (bvs, deps) <- foldM (arg t) ([], 0) (zip es (snd <$> tArgs td))
       let (s, ds) = tRet td
       return $ ExprType s False (foldl (.|.) deps (selectDeps ds bvs))
@@ -105,6 +108,9 @@ checkExpr env _ dummies types = go where
         check bv ("at " <> t <> ": Expected bound variable, got expression")
         return (bvs ++ [ds], deps)
       RegType _ ds2 -> return (bvs, deps .|. foldl (\d b -> d .&. complement b) ds (selectDeps ds2 bvs))
+
+badStructure :: T.Text
+badStructure = "Expression or proof store has structural issues"
 
 sortError :: Atom -> Atom -> T.Text
 sortError s1 s2 = "Expected sort " <> s1 <> ", got " <> s2
@@ -145,7 +151,7 @@ data Element =
   | ProofEl ProofNode
   | ConvEl
 
-verifyThm :: Env -> Pretty -> Thm -> IO ()
+verifyThm :: Env -> Maybe Pretty -> Thm -> IO ()
 verifyThm env p t = do
   check (case thKind t of
     Axiom -> S.null (thVis t)
@@ -161,12 +167,14 @@ verifyThm env p t = do
     Theorem Nothing -> throwIO UsesSorry
     Theorem (Just pr) -> verifyProof env p t bv args pr
 
-verifyProof :: Env -> Pretty -> Thm -> Deps -> [ExprType] -> Proof -> IO ()
-verifyProof env p t bv0 args (MkProof heap hyps hd) = do
+verifyProof :: Env -> Maybe Pretty -> Thm -> Deps -> [ExprType] -> Proof -> IO ()
+verifyProof env pretty t bv0 args (MkProof heap hyps hd) = do
   dummies <- newIORef (H.empty, bv0)
   els <- VM.new (V.length heap)
   zipWithM_ (\i ty -> VM.write els i (ExprEl (NRef i) ty)) [0 ..] args
   foundHyps <- newIORef S.empty
+  -- the theorem whose arguments are being checked
+  inThm <- newIORef Nothing
   let
     lisp = proofToLisp (fst <$> thHyps t) heapLisp
     heapLisp = heapToLisp (proofToLisp (fst <$> thHyps t)) (argNames (thArgs t)) heap
@@ -192,10 +200,11 @@ verifyProof env p t bv0 args (MkProof heap hyps hd) = do
       n@(NDummy a s) -> ExprEl n . ExprType s True <$> checkDummy env dummies a s
       n@(NTerm a es) -> do
         td <- termNamed env a
-        check (length es == length (tArgs td)) "Expression or proof store has structural issues"
+        check (length es == length (tArgs td)) badStructure
         deps <- forM (zip3 [0 ..] es (snd <$> tArgs td)) $ \(i, e, ty) -> do
           (_, et) <- expr a e
-          etDeps et <$ argument a Nothing i ty et
+          thm <- readIORef inThm
+          etDeps et <$ argument a thm i ty et
         return $ ExprEl n $ ExprType (fst (tRet td)) False (foldl (.|.) 0 deps)
       NHyp i e -> do
         found <- readIORef foundHyps
@@ -205,30 +214,34 @@ verifyProof env p t bv0 args (MkProof heap hyps hd) = do
       NThm a res es -> do
         td <- maybe (failWith ("theorem " <> a <> " is not in the environment")) return (getThm env a)
         let (as, ps) = splitAt (length (thArgs td)) es
-            disjoint = "at " <> a <> ": Disjoint variable violation when applying theorem"
-        ets <- forM (zip3 [0 ..] as (snd <$> thArgs td)) $ \(i, e, ty) -> do
-          (e', et) <- expr a e
-          (e', etDeps et, ty) <$ argument a Nothing i ty et
-        let disj _ _ [] = return ()
-            disj bvs prev ((_, d, ty) : rest) = case ty of
-              BoundType _ -> check (all ((== 0) . (.&. d)) prev) disjoint >> disj (bvs ++ [d]) (d : prev) rest
-              RegType _ ds -> do
-                check (and [testBit ds i || b .&. d == 0 | (i, b) <- zip [0 ..] bvs]) disjoint
-                disj bvs (d : prev) rest
-        disj [] [] ets
+            go _ _ [] = return []
+            go bvs prev ((i, e, ty) : rest) = do
+              (e', et) <- expr a e
+              argument a Nothing i ty et
+              let d = etDeps et
+              check (case ty of
+                BoundType _ -> all ((== 0) . (.&. d)) prev
+                RegType _ ds -> and [testBit ds j || b .&. d == 0 | (j, b) <- zip [0 ..] bvs]) (disjointness a)
+              (e' :) <$> go (case ty of BoundType _ -> bvs ++ [d]; _ -> bvs) (d : prev) rest
+        check (length ps == length (thHyps td)) badStructure
+        writeIORef inThm (Just a)
+        args' <- go [] [] (zip3 [0 ..] as (snd <$> thArgs td))
         (res', _) <- expr a res
-        unify <- unifier (thHeap td) [e | (e, _, _) <- ets]
-        let mismatch i got = do
-              let largs = map lisp as
-                  (shyps, sret) = instantiate td largs
-              msg <- substError p i (List (Atom a : largs)) (lisp got) shyps sret
-              failWith ("at " <> a <> ": " <> msg)
+        unify <- unifier a (thHeap td) args'
+        let mismatch i got = case pretty of
+              Nothing -> failWith (wrongProof a i)
+              Just p -> do
+                let largs = map lisp as
+                    (shyps, sret) = instantiate td largs
+                msg <- substError p i (List (Atom a : largs)) (lisp got) shyps sret
+                failWith ("at " <> a <> ": " <> msg)
         r <- unify (thRet td) res'
         unless r $ mismatch Nothing res'
         forM_ (zip3 [0 ..] ps (snd <$> thHyps td)) $ \(i, e, tgt) -> do
           h <- proof (Just a) e
           ok <- unify tgt h
           unless ok $ mismatch (Just i) h
+        writeIORef inThm Nothing
         return $ ProofEl (unref res)
       NConv tgt c e -> do
         rhs <- proof Nothing e
@@ -242,26 +255,43 @@ verifyProof env p t bv0 args (MkProof heap hyps hd) = do
       NRefl e -> unless (same e lhs && same e rhs) $ wrongConv Nothing lhs rhs
       NSym c' -> conv c' rhs lhs
       NCong a cs -> case (headNode lhs, headNode rhs) of
-        (NTerm a1 ls, NTerm a2 rs) | a == a1 && a == a2 ->
+        (NTerm a1 ls, NTerm a2 rs) | a == a1 && a == a2 -> do
+          check (length cs == length ls && length cs == length rs) badStructure
           forM_ (zip3 cs ls rs) $ \(c', l, r) -> conv c' (unref l) (unref r)
         _ -> wrongConv (Just a) lhs rhs
       NUnfold a es sub c' -> case headNode lhs of
         NTerm a1 ls | a == a1 -> case tKind <$> getTerm env a of
           Just (DefDecl (Just (Expr dheap e))) -> do
+            check (length es == length ls) badStructure
             unless (and (zipWith same es ls)) $ wrongConv (Just a) lhs rhs
-            unify <- unifier dheap (map unref es)
+            unify <- unifier a dheap (map unref es)
             ok <- unify e sub
-            unless ok $ failWith ("at " <> a <> ": Conv proved the wrong thing")
+            unless ok $ failWith (wrongProof a Nothing)
             conv c' (unref sub) rhs
           _ -> failWith ("at " <> a <> ": Cannot unfold a non-definition")
         _ -> wrongConv (Just a) lhs rhs
       _ -> failWith "Expected conv, got expr or proof"
 
     wrongConv a lhs rhs = do
-      l <- ppFormula p (lisp lhs)
-      r <- ppFormula p (lisp rhs)
+      sides <- forM pretty $ \p -> do
+        l <- ppFormula p (lisp lhs)
+        r <- ppFormula p (lisp rhs)
+        return $ ": expected\n" <> l <> "\n  =\n" <> r
       failWith $ maybe "" (\a' -> "at " <> a' <> ": ") a <>
-        "Conv proved the wrong thing: expected\n" <> l <> "\n  =\n" <> r
+        "Conv proved the wrong thing" <> fold sides
+
+    -- The message when a subproof, or the conclusion if there is no number, is something else.
+    wrongProof :: Atom -> Maybe Int -> T.Text
+    wrongProof a i = "at " <> a <> ": Subproof " <> T.pack (maybe "None" (\n -> "Some(" <> show n <> ")") i) <>
+      " failed to prove what it should"
+    disjointness a = "at " <> a <> ": Disjoint variable violation when applying theorem"
+
+    -- The variables in an expression that was checked.
+    depsOf = \case
+      NRef i -> VM.read els i >>= \case ExprEl _ ty -> return (etDeps ty); _ -> return 0
+      NDummy a _ -> H.lookupDefault 0 a . fst <$> readIORef dummies
+      NTerm _ es -> foldl (.|.) 0 <$> mapM depsOf es
+      _ -> return 0
 
     unref = \case
       NRef i | NRef j <- heap V.! i, i /= j -> unref (NRef j)
@@ -271,17 +301,18 @@ verifyProof env p t bv0 args (MkProof heap hyps hd) = do
       n' -> n'
     same a b = case (unref a, unref b) of
       (NRef i, NRef j) -> i == j
-      (NTerm x xs, NTerm y ys) -> x == y && and (zipWith same xs ys)
+      (NTerm x xs, NTerm y ys) -> x == y && sameArgs xs ys
       (NDummy x _, NDummy y _) -> x == y
       (NTerm _ _, NRef _) -> structural a b
       (NRef _, NTerm _ _) -> structural a b
       _ -> False
     structural a b = case (headNode a, headNode b) of
-      (NTerm x xs, NTerm y ys) -> x == y && and (zipWith same xs ys)
+      (NTerm x xs, NTerm y ys) -> x == y && sameArgs xs ys
       _ -> False
+    sameArgs xs ys = length xs == length ys && and (zipWith same xs ys)
 
     -- | Match an expression in a declaration against its instance in the proof.
-    unifier eheap eargs = do
+    unifier name eheap eargs = do
       assigned <- newIORef (H.fromList (zip [0 ..] eargs))
       dummy <- newIORef H.empty
       let go e n = case e of
@@ -292,7 +323,11 @@ verifyProof env p t bv0 args (MkProof heap hyps hd) = do
                 ok <$ modifyIORef' assigned (H.insert (i :: Int) (unref n))
             EDummy a _ -> H.lookup a <$> readIORef dummy >>= \case
               Just n' -> return (same n n')
-              Nothing -> True <$ modifyIORef' dummy (H.insert a (unref n))
+              Nothing -> do
+                d <- depsOf (unref n)
+                used <- readIORef assigned >>= mapM depsOf . H.elems
+                check (all ((== 0) . (.&. d)) used) (disjointness name)
+                True <$ modifyIORef' dummy (H.insert a (unref n))
             EApp a es -> case headNode n of
               NTerm a' ns | a == a' && length es == length ns ->
                 foldM (\ok (e', n') -> if ok then go e' n' else return False) True (zip es ns)
@@ -304,7 +339,7 @@ verifyProof env p t bv0 args (MkProof heap hyps hd) = do
     VM.write els i $ case el of
       ExprEl _ ty -> ExprEl (NRef i) ty
       _ -> el
-  unify <- unifier (thHeap t) (map NRef [0 .. length args - 1])
+  unify <- unifier (thName t) (thHeap t) (map NRef [0 .. length args - 1])
   forM_ (zip3 [0 ..] hyps (snd <$> thHyps t)) $ \(i, h, tgt) -> do
     -- hypotheses that are not in the heap have not been checked yet
     case h of

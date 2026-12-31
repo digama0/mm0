@@ -1,6 +1,6 @@
 -- | Adding declarations to the environment, including those that come from lisp values.
 module MM0.Compiler.AddDecl (
-  addTermDecl, addThmDecl, addTerm, addThm, AwaitingProof, finishThm) where
+  addTermDecl, addPlainDecl, addThmDecl, addTerm, addThm, AwaitingProof, finishThm) where
 
 import Control.Monad
 import Control.Monad.IO.Class
@@ -13,6 +13,7 @@ import MM0.Compiler.Env
 import MM0.Compiler.Lisp
 import MM0.Compiler.LocalContext
 import MM0.Compiler.Monad
+import MM0.Compiler.Pretty (Pretty)
 import MM0.Compiler.Proof
 import MM0.Compiler.Source
 import MM0.Compiler.Verify
@@ -20,17 +21,21 @@ import MM0.Compiler.Verify
 -- | Check a declaration and add it to the environment.
 -- Declarations that are named @_@ are only checked.
 addTermDecl :: Span -> Term -> Elab ()
-addTermDecl sp t = add sp (tName t) (TermD t)
+addTermDecl sp t = getPretty >>= \p -> add sp (Just p) (TermD t)
 
 addThmDecl :: Span -> Thm -> Elab ()
-addThmDecl sp t = add sp (thName t) (ThmD t)
+addThmDecl sp t = getPretty >>= \p -> add sp (Just p) (ThmD t)
 
-add :: Span -> Atom -> Decl -> Elab ()
-add sp name d = do
+-- | Add a declaration from a file without notations, so expressions are not shown in errors.
+addPlainDecl :: Span -> Decl -> Elab ()
+addPlainDecl sp = add sp Nothing
+
+add :: Span -> Maybe Pretty -> Decl -> Elab ()
+add sp p d = do
+  let name = case d of TermD t -> tName t; ThmD t -> thName t
   env <- getEnv
   env' <- either (throwE . redeclarationError sp) return (addDecl d env)
-  unless (name /= "_" && H.member name (eDecls env)) $ do
-    p <- getPretty
+  unless (name /= "_" && H.member name (eDecls env)) $
     liftIO (verifyDecl env p d) >>= \case
       Left UsesSorry -> return ()
       Left TooManyVars | name /= "_" -> report $ errorAt sp tooManyBoundVars

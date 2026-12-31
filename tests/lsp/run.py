@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Integration tests for the Rust and Haskell MM0 LSP servers.
+"""Integration tests for the LSP servers of all MM0 implementations.
 
-The two servers expose different capabilities and some different response
-shapes.  These tests therefore check each server independently, then compare
-only the behavior they currently share: diagnostics for a valid document and
-the declaration names, kinds, and selection ranges returned by documentSymbol.
+An implementation is tested if its usage message lists a `server` command, and
+skipped otherwise, so that a new server is tested without changing this file.
+
+The servers expose different capabilities and some different response shapes.
+These tests therefore check each server independently, then compare only the
+behavior they currently share with mm0-rs: diagnostics for a valid document, the
+error after an edit, and the declaration names, kinds, and selection ranges returned by documentSymbol.
 """
 
 from __future__ import annotations
@@ -12,19 +15,30 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import subprocess
 import threading
 import time
 import unittest
 
 
-RUST_SERVER = os.environ.get("MM0_RS", "mm0-rs")
-HASKELL_SERVER = os.environ.get("MM0_HS", "mm0-hs")
+# The other implementations are compared to the first one.
+IMPLEMENTATIONS = {
+    "rust": os.environ.get("MM0_RS", "mm0-rs"),
+    "haskell": os.environ.get("MM0_HS", "mm0-hs"),
+    "lean": os.environ.get("MM0_LEAN", "mm0-lean"),
+}
+REFERENCE = next(iter(IMPLEMENTATIONS))
 DOCUMENT_URI = "file:///tmp/mm0-lsp-parity.mm1"
 DOCUMENT = """strict provable sort wff;
 term A: wff;
 def B: wff = $ A $;
 """
+# Replaces the `A` in the definition with a term that does not exist.
+EDIT = {
+    "range": {"start": {"line": 2, "character": 15}, "end": {"line": 2, "character": 16}},
+    "text": "C",
+}
 TIMEOUT = 15
 
 
@@ -145,6 +159,13 @@ class LspClient:
                 stream.close()
 
 
+def has_server(executable: str) -> bool:
+    usage = subprocess.run(
+        [executable, "--help"], capture_output=True, text=True, timeout=TIMEOUT
+    )
+    return bool(re.search(r"^\s*(\S+ )?server\b", usage.stdout + usage.stderr, re.M))
+
+
 def run_session(executable: str):
     client = LspClient(executable, executable)
     try:
@@ -176,8 +197,25 @@ def run_session(executable: str):
         )
         if "error" in symbols:
             raise AssertionError(f"documentSymbol failed: {symbols['error']!r}")
+        client.notify(
+            "textDocument/didChange",
+            {
+                "textDocument": {"uri": DOCUMENT_URI, "version": 2},
+                "contentChanges": [EDIT],
+            },
+        )
+        edited = client.wait_for(
+            lambda message: message.get("method") == "textDocument/publishDiagnostics"
+            and message.get("params", {}).get("uri") == DOCUMENT_URI
+            and message["params"].get("version") == 2
+        )
         client.shutdown()
-        return {"initialize": initialized, "diagnostics": diagnostics, "symbols": symbols}
+        return {
+            "initialize": initialized,
+            "diagnostics": diagnostics,
+            "symbols": symbols,
+            "edited": edited,
+        }
     finally:
         client.kill()
 
@@ -206,13 +244,30 @@ def diagnostics_projection(session):
     return params["uri"], params.get("version"), params["diagnostics"]
 
 
-class LspIntegrationTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.rust = run_session(RUST_SERVER)
-        cls.haskell = run_session(HASKELL_SERVER)
+def edited_projection(session):
+    """The errors after an edit, without the name of the server that is in each of them."""
+    return [
+        (range_tuple(error["range"]), error["severity"], error["message"])
+        for error in session["edited"]["params"]["diagnostics"]
+    ]
 
-    def assert_server_session(self, session) -> None:
+
+class LspIntegrationTests(unittest.TestCase):
+    """The tests for each implementation are added below."""
+
+    sessions: dict = {}
+
+    def session(self, name: str):
+        """The results of a session with a server, which is only started once."""
+        if name not in self.sessions:
+            executable = IMPLEMENTATIONS[name]
+            if not has_server(executable):
+                self.skipTest(f"{name} does not have a language server")
+            self.sessions[name] = run_session(executable)
+        return self.sessions[name]
+
+    def check_server(self, name: str) -> None:
+        session = self.session(name)
         capabilities = session["initialize"]["result"]["capabilities"]
         for provider in (
             "completionProvider",
@@ -231,17 +286,32 @@ class LspIntegrationTests(unittest.TestCase):
             [("A", 9), ("B", 9), ("wff", 5)],
             sorted((name, kind) for name, kind, _ in symbol_projection(session)),
         )
+        self.assertEqual(1, len(edited_projection(session)))
 
-    def test_rust_lsp(self) -> None:
-        self.assert_server_session(self.rust)
+    def check_parity(self, name: str) -> None:
+        session = self.session(name)
+        reference = self.session(REFERENCE)
+        for projection in (diagnostics_projection, symbol_projection, edited_projection):
+            self.assertEqual(projection(reference), projection(session))
 
-    def test_haskell_lsp(self) -> None:
-        self.assert_server_session(self.haskell)
+    def test_reference(self) -> None:
+        self.assertTrue(has_server(IMPLEMENTATIONS[REFERENCE]))
 
-    def test_rust_haskell_parity(self) -> None:
-        self.assertEqual(diagnostics_projection(self.rust), diagnostics_projection(self.haskell))
-        self.assertEqual(symbol_projection(self.rust), symbol_projection(self.haskell))
 
+def add_tests() -> None:
+    for name in IMPLEMENTATIONS:
+        setattr(
+            LspIntegrationTests, f"test_{name}_lsp", lambda self, name=name: self.check_server(name)
+        )
+        if name != REFERENCE:
+            setattr(
+                LspIntegrationTests,
+                f"test_{REFERENCE}_{name}_parity",
+                lambda self, name=name: self.check_parity(name),
+            )
+
+
+add_tests()
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

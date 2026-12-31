@@ -1,0 +1,23 @@
+name = "mm0-lean"
+version = "0.1.0"
+defaultTargets = ["mm0-lean"]
+
+[[require]]
+name = "NonEmpty"
+git = "https://github.com/srghma/lean-nonempty"
+rev = "main"
+
+# NonEmpty asks for the version of aesop that goes with its own toolchain
+[[require]]
+name = "aesop"
+scope = "leanprover-community"
+rev = "v4.38.0-rc2"
+
+[[lean_lib]]
+name = "MM0"
+srcDir = "src"
+
+[[lean_exe]]
+name = "mm0-lean"
+root = "Main"
+srcDir = "src"

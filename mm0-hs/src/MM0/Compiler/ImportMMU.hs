@@ -175,7 +175,7 @@ importMMU file src opts unique = do
       return $ DefDecl (Just (Expr heap (node i)))
     close
     end <- get
-    lift $ addTermDecl sp $ Term x 0 (FileSpan file sp) (Span start end) vis Nothing args ret kind
+    lift $ addPlainDecl sp $ TermD $ Term x 0 (FileSpan file sp) (Span start end) vis Nothing args ret kind
 
   theorem start isThm vis = do
     Name sp x <- name
@@ -197,7 +197,7 @@ importMMU file src opts unique = do
       return $ Theorem (Just (MkProof pheap (map (pnode . snd) hs) (pnode p)))
     close
     end <- get
-    lift $ addThmDecl sp $ Thm x (FileSpan file sp) (Span start end) vis Nothing args heap
+    lift $ addPlainDecl sp $ ThmD $ Thm x (FileSpan file sp) (Span start end) vis Nothing args heap
       (fmap node <$> hyps) (node ret) kind
 
   -- * Expressions and proofs

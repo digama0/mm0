@@ -266,7 +266,7 @@ jobs:
   tests:
     name: Tests
     runs-on: ubuntu-latest
-    needs: [build-mm0-rs, build-mm0-hs]
+    needs: [build-mm0-rs, build-mm0-hs, build-mm0-lean]
     steps:
       - uses: actions/checkout@v4
       - run: mkdir -p "$GITHUB_WORKSPACE/bin"
@@ -278,6 +278,10 @@ jobs:
         with:
           name: mm0-hs
           path: ./bin
+      - uses: actions/download-artifact@v4
+        with:
+          name: mm0-lean
+          path: ./bin
       - working-directory: mm0-c
         run: gcc main.c -O2 -Wall -o $GITHUB_WORKSPACE/bin/mm0-c
       # The mmb/ groups are mutants of a compiled library, so they have no .mm0
@@ -288,7 +292,7 @@ jobs:
         run: gcc main.c -O2 -Wall -DNO_PARSER -o $GITHUB_WORKSPACE/bin/mm0-c-np
       - working-directory: bin
         run: |
-          chmod +x mm0-rs mm0-hs
+          chmod +x mm0-rs mm0-hs mm0-lean
           echo "$GITHUB_WORKSPACE/bin" >> $GITHUB_PATH
       - name: Install qemu-user
         run: |
@@ -316,7 +320,48 @@ jobs:
       - working-directory: tests
         env:
           STRICT: 1
+          COMPILERS: rs hs lean
         run: ./run-tests.sh
+      - name: Run examples parity
+        if: ${{ !cancelled() }}
+        working-directory: tests
+        env:
+          COMPILERS: rs hs lean
+        run: ./run-examples.sh
+
+  build-mm0-lean:
+    name: mm0-lean
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache elan toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: ${{ runner.os }}-elan-${{ hashFiles('mm0-lean/lean-toolchain') }}
+          restore-keys: ${{ runner.os }}-elan-
+      - name: Install elan
+        run: |
+          if [ ! -x "$HOME/.elan/bin/lake" ]; then
+            curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+              | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Cache the mm0-lean build
+        uses: actions/cache@v4
+        with:
+          path: mm0-lean/.lake
+          key: ${{ runner.os }}-lake-${{ hashFiles('mm0-lean/lean-toolchain', 'mm0-lean/lakefile.toml', 'mm0-lean/lake-manifest.json') }}-${{ hashFiles('mm0-lean/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-lake-${{ hashFiles('mm0-lean/lean-toolchain', 'mm0-lean/lakefile.toml', 'mm0-lean/lake-manifest.json') }}-
+            ${{ runner.os }}-lake-
+      - name: Build mm0-lean
+        working-directory: mm0-lean
+        run: lake build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mm0-lean
+          path: mm0-lean/.lake/build/bin/mm0-lean
 
   build-mm0-hs:
     name: mm0-hs

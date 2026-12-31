@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Runs all tests. You need mm0-rs, mm0-hs and mm0-c to be on your path, or set
-# MM0_RS, MM0_HS and MM0_C.
+# Runs all tests. You need mm0-rs, mm0-hs, mm0-lean and mm0-c to be on your path,
+# or set MM0_RS, MM0_HS, MM0_LEAN and MM0_C.
 #
-# Tests of the compilers are run with both mm0-rs and mm0-hs, which have to print
-# the same messages as well as have the expected result. See parity.sh.
+# Tests of the compilers are run with mm0-rs, mm0-hs and mm0-lean, which have to
+# print the same messages as well as have the expected result. Set COMPILERS to
+# only run some of them (such as "rs hs"). See parity.sh.
 #
 # The x86 spec suite additionally wants python3, objdump and a C compiler, and
 # will use qemu-x86_64 as a second runtime oracle if it is installed. It is run
@@ -38,10 +39,10 @@ run_test() {
   esac
 }
 
-# Usage: run_both RUNNER PREFIX GROUP EXT EXPECT
+# Usage: run_all RUNNER PREFIX GROUP EXT EXPECT
 #
-# Runs all of the tests in a directory with both compilers.
-run_both() {
+# Runs all of the tests in a directory with every compiler.
+run_all() {
   local test
   for test in "$3"/*."$4"; do
     [ -e "$test" ] || continue
@@ -55,6 +56,7 @@ print_section() {
   echo "${cyan}--- $1 ---${off}"
 }
 
+require_compilers
 require "$MM0_RS" "$MM0_HS" "${MM0_C:-mm0-c}"
 
 # --- mm0_mmu section ---
@@ -62,13 +64,13 @@ if [ -d mm0_mmu ]; then
   cd mm0_mmu
 
   print_section "mm0_mmu: pass"
-  run_both ./run-mm0.sh mm0_mmu/ pass mm0 pass
+  run_all ./run-mm0.sh mm0_mmu/ pass mm0 pass
 
   print_section "mm0_mmu: fail"
-  run_both ./run-mm0.sh mm0_mmu/ fail mm0 fail
+  run_all ./run-mm0.sh mm0_mmu/ fail mm0 fail
 
   print_section "mm0_mmu: run"
-  run_both ./run-mm0.sh mm0_mmu/ run mm0 any
+  run_all ./run-mm0.sh mm0_mmu/ run mm0 any
 
   print_section "mm0_mmu: verify (mm0-hs verifier)"
   for test in pass/*.mmu; do
@@ -87,7 +89,7 @@ if [ -d mm1 ]; then
   cd mm1
 
   print_section "mm1: pass"
-  run_both ./run.sh mm1/ pass mm1 pass
+  run_all ./run.sh mm1/ pass mm1 pass
 
   cd ..
 fi
@@ -108,7 +110,7 @@ fi
 
 # --- LSP section ---
 if [ -d lsp ]; then
-  print_section "lsp: rust/haskell"
+  print_section "lsp: all implementations with a language server"
   python3 ./lsp/run.py || exit_code=1
   echo
 fi

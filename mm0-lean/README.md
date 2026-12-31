@@ -1,6 +1,49 @@
 # `mm0-lean`
 
-This is not a particular product, but rather a collection of scratch files and formalizations at different levels of interest.
+This directory has two unrelated parts:
+
+* `src/` is a Lean 4 port of the MM0/MM1 compiler in [`mm0-hs`](../mm0-hs).
+* `mm0/` and `x86/` are Lean 3 files. This is not a particular product, but rather a collection of scratch files and formalizations at different levels of interest.
+
+# The compiler
+
+`mm0-lean compile` elaborates `.mm0`, `.mm1` and `.mmu` files, and writes `.mmb` and `.mmu` files. It accepts the same files as [`mm0-rs`](../mm0-rs) and prints the same messages, which is checked by `just test` and `just test-examples`.
+
+    lake build
+    .lake/build/bin/mm0-lean compile ../examples/peano.mm1 peano.mmb
+
+The version of Lean is in `lean-toolchain`. The library `lean-nonempty` has to be next to this repository, in `../../lean-nonempty`.
+
+Importing `.mmb` files is not supported.
+
+MMC programs are parsed and type checked with the same messages as in `mm0-rs`, except for labeled blocks and a few rare constructs. Only a part of MMC can be compiled, which is enough for [`hello_mmc.mm1`](../examples/hello_mmc.mm1): procedures without parameters and results, whose body consists of values that can be computed by the compiler, constant arrays of bytes, `sys_write`, and calls of other procedures. The generated program and the theorem about it are the same as those of `mm0-rs`. For anything else there is an error that says what is not supported.
+
+`mm0-lean server` is a language server, which uses the message types of Lean's own server (`Lean.Data.Lsp`). It has diagnostics, hover, go to definition, document symbols and completion. Changed files are elaborated again together with the open files that import them, and imports see the text in the editor.
+
+## Design
+
+Incorrect data is ruled out by types where possible:
+
+* `Ir n` is compiled lisp code with `n` local variables, which are de Bruijn indices in `Fin n`. Closures have exactly as many values as their code expects.
+* `ExprNode n` and `ProofNode hyps n` can only refer to the first `n` elements of the heap, and in a `Heap` every element only refers to earlier ones. So expressions with sharing are never cyclic, and always have a value.
+* `Exp procs n` is an MMC expression with `n` variables in scope, which can call the first `procs` procedures. In a `Program` every procedure only calls earlier ones.
+* `Telescope args bound` are the arguments of a declaration. The dependencies of an argument can only be bound variables before it.
+
+The files are in `src/MM0/`:
+
+| directory | |
+| --------- | - |
+| `Syntax/` | positions, and the syntax of files; the parser uses `Std.Internal.Parsec`, and tokens are a `String.Slice` of the file |
+| `Env/` | expressions and proofs, declarations and notations, reading math formulas, and checking declarations before they are added |
+| `Print/` | printing math formulas, declarations and errors |
+| `Lisp/` | lisp values, compiling lisp to `Ir`, and running it |
+| `Elab/` | elaborating terms, proofs and statements |
+| `Convert/` | proof files: `.mmu` and `.mmb` |
+| `Mmc/` | the MMC compiler: `Parser` resolves names, `Unify` and `Check` are the type checker, `X86` generates machine code, and `Logic`, `Rules` and `Prove` prove that it is correct |
+| `Server/` | the language server |
+| `Driver/` | loading files, and the command line |
+
+# The Lean 3 files
 
 ## Compilation
 
