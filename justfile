@@ -37,6 +37,12 @@ test:
       MM0_C="{{justfile_directory()}}/mm0-c/mm0-c" \
       ./tests/run-tests.sh
 
+test-examples:
+    @echo "testing that hs and rs accept the same examples, with the same messages"
+    @MM0_RS="{{justfile_directory()}}/mm0-rs/target/release/mm0-rs" \
+      MM0_HS="{{justfile_directory()}}/mm0-hs/$(cd mm0-hs && stack path --dist-dir 2>/dev/null)/build/mm0-hs/mm0-hs" \
+      ./tests/run-examples.sh
+
 # -------------------------
 # Examples build
 # -------------------------

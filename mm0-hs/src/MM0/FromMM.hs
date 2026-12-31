@@ -248,12 +248,15 @@ mkThmBuilder _ rm n [] = Builder undefined $
   Right . uncurry (K.PThm n) . partitionEithers . reorder rm
 mkThmBuilder pa rm n ns = let m = M.fromList ns in
   Builder undefined $ \ps -> Right $
-    let vs = (\(Left (SVar v)) -> v) <$> reorder pa ps in
+    let vs = boundVar <$> reorder pa ps in
     if allUnique vs then
       uncurry (K.PThm n) $ partitionEithers $ reorder rm ps
     else
       let {bu = bundle vs; (t, rm') = m M.! bu} in
       uncurry (K.PThm t) $ partitionEithers $ reorder rm' ps
+  where
+  boundVar (Left (SVar v)) = v
+  boundVar _ = error "expected a bound variable"
 
 data SplitFrame = SplitFrame {
   _sfBound :: [A.Binder],

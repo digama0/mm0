@@ -15,64 +15,69 @@
 {-# HLINT ignore "Redundant <$>" #-}
 module MM0.Server (server) where
 
-import Control.Concurrent
-import Control.Concurrent.Async
-import Control.Concurrent.STM
 import qualified Control.Exception as E
 import Control.Lens ((^.))
 import Control.Monad
 import Control.Monad.Reader
-import Control.Monad.IO.Class
 import Data.Default
+import Data.Functor ((<&>))
+import Data.IORef
 import Data.List
 import Data.Maybe
-import Data.Int (Int32)
-import qualified Data.Aeson as A
 import qualified Data.HashMap.Strict as H
 import qualified Data.Map as Map
-import qualified Data.Vector as V
-import qualified Data.Vector.Mutable.Dynamic as VD
 import qualified Data.Text as T
 import qualified Data.Text.IO as T
 import qualified Language.LSP.Server as LSP
 import Language.LSP.Protocol.Types
 import Language.LSP.Protocol.Message
-import Language.LSP.Protocol.Lens hiding (id)
 import qualified Language.LSP.Protocol.Lens as L
 import Language.LSP.Diagnostics (partitionBySource)
 import Language.LSP.VFS
 import Network.URI
-import System.IO
-import System.IO.Error
-import System.Timeout
 import System.Exit
-import qualified System.Log.Logger as L
 import qualified Data.Text.Mixed.Rope as Rope
-import MM0.Compiler.PositionInfo
+import MM0.Compiler.AST (AST, Stmt(..), astErrors, binderSpan)
 import qualified MM0.Compiler.AST as CA
-import qualified MM0.Compiler.Parser as CP
-import MM0.Compiler.PrettyPrinter hiding (doc)
+import MM0.Compiler.Elaborator
+import MM0.Compiler.Env (Env(..), LispData(..))
 import qualified MM0.Compiler.Env as CE
-import qualified MM0.Compiler.Elaborator as CE
-import MM0.Compiler.Elaborator (ErrorLevel(..))
-import MM0.Util
-import qualified Control.Monad.Trans.State.Strict as State
-import qualified Control.Monad.Trans.Except as Except
+import qualified MM0.Compiler.Lisp as CL
+import MM0.Compiler.Monad (defaultOptions)
+import MM0.Compiler.Parser (parseAST)
+import MM0.Compiler.PositionInfo
+import MM0.Compiler.Pretty (newPretty)
+import MM0.Compiler.Signature
+import MM0.Compiler.Source (ErrorLevel(..), FileRef(..), FileSpan(..), Source, Span(..), encode, mkFileRef, mkSource)
+import qualified MM0.Compiler.Source as CS
 
 server :: [String] -> IO ()
 server ("--debug" : _) = runServer True
 server _ = runServer False
 
-catchAll :: forall a. IO a -> IO ()
-catchAll m = void (E.try m :: IO (Either E.SomeException a))
-
 -- State management
 data FileCache = FC {
-  _fcText :: T.Text,
-  _fcLines :: Lines,
-  _fcAST :: CA.AST,
-  _fcSpans :: V.Vector Spans,
-  fcEnv :: CE.Env }
+  fcAST :: AST,
+  fcErrors :: [CS.Diagnostic],
+  fcEnv :: Env }
+
+fcSource :: FileCache -> Source
+fcSource = CA.astSource . fcAST
+
+-- | Elaborate the contents of a file. Imports are not supported.
+elaborateText :: NormalizedUri -> T.Text -> IO FileCache
+elaborateText nuri str = do
+  let uri' = fromNormalizedUri nuri
+      ast = parseAST (mkSource (encode str))
+  file <- mkFileRef (fromMaybe "" (uriToFilePath uri'))
+  unique <- newIORef 0
+  (errs, env, _) <- elaborate Config {
+    cfgFile = file,
+    cfgMM0Mode = "mm0" `T.isSuffixOf` getUri uri',
+    cfgOptions = defaultOptions,
+    cfgUnique = unique,
+    cfgImport = \_ -> ioError (userError "imports not supported") } ast
+  return $ FC ast (astErrors ast ++ errs) env
 
 type HandlerM = LSP.LspM ()
 
@@ -174,10 +179,9 @@ handleCompletion :: TRequestMessage 'Method_TextDocumentCompletion -> (Either (T
 handleCompletion req responder = do
   let params = req ^. L.params
       doc = params ^. L.textDocument
-      pos = params ^. L.position
       uri = doc ^. L.uri
 
-  result <- getCompletions (toNormalizedUri uri) pos
+  result <- getCompletions (toNormalizedUri uri)
   case result of
     Left err -> responder $ Left $ toTError err
     Right items -> responder $ Right $ InL items
@@ -192,13 +196,10 @@ handleHover req responder = do
 
   getFileCache nuri >>= \case
     Left err -> responder $ Left $ toTError err
-    Right (FC _ larr ast sps env) ->
-      case getPosInfo ast sps (toOffset larr pos) of
-        Nothing -> responder $ Right $ InR Null
-        Just (stmt, CA.Span o pi') ->
-          case makeHover env (toRange larr o) stmt pi' of
-            Nothing -> responder $ Right $ InR Null
-            Just h -> responder $ Right $ InL h
+    Right fc -> do
+      h <- liftIO $ join <$> traverse (uncurry (makeHover fc))
+        (positionInfo (fcEnv fc) (fcAST fc) (toOffset (fcSource fc) pos))
+      responder $ Right $ maybe (InR Null) InL h
 
 handleDefinition :: TRequestMessage 'Method_TextDocumentDefinition -> (Either (TResponseError 'Method_TextDocumentDefinition) (Definition |? ([DefinitionLink] |? Null)) -> HandlerM ()) -> HandlerM ()
 handleDefinition req responder = do
@@ -210,28 +211,21 @@ handleDefinition req responder = do
 
   getFileCache nuri >>= \case
     Left err -> responder $ Left $ toTError err
-    Right (FC _ larr ast sps env) ->
-      case getPosInfo ast sps (toOffset larr pos) of
-        Nothing -> responder $ Right $ InR $ InR Null
-        Just (_, CA.Span _ pi') ->
-          let locs = goToDefinition larr env uri pi'
-          in if null locs
-             then responder $ Right $ InR $ InR Null
-             else responder $ Right $ InL $ Definition $ InR locs
+    Right fc -> case positionInfo (fcEnv fc) (fcAST fc) (toOffset (fcSource fc) pos) of
+      Just (_, info) | locs@(_ : _) <- goToDefinition fc uri info ->
+        responder $ Right $ InL $ Definition $ InR locs
+      _ -> responder $ Right $ InR $ InR Null
 
 handleDocumentSymbols :: TRequestMessage 'Method_TextDocumentDocumentSymbol -> (Either (TResponseError 'Method_TextDocumentDocumentSymbol) ([SymbolInformation] |? ([DocumentSymbol] |? Null)) -> HandlerM ()) -> HandlerM ()
 handleDocumentSymbols req responder = do
   let params = req ^. L.params
       doc = params ^. L.textDocument
       uri = doc ^. L.uri
-      nuri = toNormalizedUri uri
-      fileUri = fromNormalizedUri nuri
-      file = fromMaybe "" $ uriToFilePath fileUri
 
-  getFileCache nuri >>= \case
+  getFileCache (toNormalizedUri uri) >>= \case
     Left err -> responder $ Left $ toTError err
-    Right (FC _ larr _ _ env) -> do
-      symbols <- liftIO $ getSymbols larr file env
+    Right fc -> do
+      symbols <- liftIO $ getSymbols fc
       responder $ Right $ InR $ InL symbols
 
 -- | Helper to convert generic ResponseError to the typed TResponseError required by handlers
@@ -242,113 +236,53 @@ logError :: T.Text -> LSP.LspM () ()
 logError msg = LSP.sendNotification SMethod_WindowLogMessage $
   LogMessageParams MessageType_Error msg
 
-logInfo :: T.Text -> LSP.LspM () ()
-logInfo msg = LSP.sendNotification SMethod_WindowLogMessage $
-  LogMessageParams MessageType_Info msg
-
 elSeverity :: ErrorLevel -> DiagnosticSeverity
 elSeverity ELError = DiagnosticSeverity_Error
 elSeverity ELWarning = DiagnosticSeverity_Warning
 elSeverity ELInfo = DiagnosticSeverity_Information
 
-toOffset :: Lines -> Position -> Int
-toOffset larr (Position l c) = posToOff larr (fromIntegral l) (fromIntegral c)
+toOffset :: Source -> Position -> Int
+toOffset src (Position l c) = CS.toOffset src (fromIntegral l) (fromIntegral c)
 
-toPosition :: Lines -> Int -> Position
-toPosition larr n = let (l, c) = offToPos larr n in Position (fromIntegral l) (fromIntegral c)
+toRange :: Source -> Span -> Range
+toRange src (Span a b) = Range (pos a) (pos b) where
+  pos o = let (l, c) = CS.toPosUtf16 src o in Position (fromIntegral l) (fromIntegral c)
 
-toRange :: Lines -> (Int, Int) -> Range
-toRange larr (o1, o2) = Range (toPosition larr o1) (toPosition larr o2)
-
-toLocation :: Lines -> (FilePath, (Int, Int)) -> Location
-toLocation larr (p, r) = Location (filePathToUri p) (toRange larr r)
+toLocation :: Source -> FileSpan -> Location
+toLocation src (FileSpan file sp) = Location (filePathToUri (frPath file)) (toRange src sp)
 
 sendDiagnostics :: NormalizedUri -> Maybe Int32 -> T.Text -> HandlerM ()
 sendDiagnostics uri version str = do
-  let fileUri = fromNormalizedUri uri
-      file = fromMaybe "" $ uriToFilePath fileUri
-      larr = getLines str
-      isMM0 = T.isSuffixOf "mm0" (getUri $ fromNormalizedUri uri)
-      (errs, _, ast) = CP.parseAST file str
-
-  -- Simplified elaboration - in full version you'd need proper state management
-  (errs', env) <- liftIO $ CE.elaborate
-    (CE.ElabConfig isMM0 True False file (\_ -> return $ Left "imports not supported"))
-    (CE.toElabError def file <$> errs) ast
-
-  let diags = elabErrorDiags larr errs'
+  fc <- liftIO $ elaborateText uri str
+  let diags = toDiagnostic (fcSource fc) <$> fcErrors fc
   liftLsp $ LSP.publishDiagnostics 100 uri version (partitionBySource diags)
 
-elabErrorDiags :: Lines -> [CE.ElabError] -> [Diagnostic]
-elabErrorDiags larr = mapMaybe toDiag where
-  toRel :: ((FilePath, (Int, Int)), T.Text) -> DiagnosticRelatedInformation
-  toRel (loc, msg) = DiagnosticRelatedInformation (toLocation larr loc) msg
-  toDiag :: CE.ElabError -> Maybe Diagnostic
-  toDiag (CE.ElabError _ _ False _ _) = Nothing
-  toDiag (CE.ElabError l (_, o) True msg es) =
-    Just $ Diagnostic
-      { _range = toRange larr o
-      , _severity = Just (elSeverity l)
-      , _code = Nothing
-      , _codeDescription = Nothing
-      , _source = Just "MM0"
-      , _message = msg
-      , _tags = Nothing
-      , _relatedInformation = Just (toRel <$> es)
-      , _data_ = Nothing
-      }
+toDiagnostic :: Source -> CS.Diagnostic -> Diagnostic
+toDiagnostic src (CS.Diagnostic level sp msg related) = Diagnostic
+  { _range = toRange src sp
+  , _severity = Just (elSeverity level)
+  , _code = Nothing
+  , _codeDescription = Nothing
+  , _source = Just "MM0"
+  , _message = msg
+  , _tags = Nothing
+  , _relatedInformation = Just [DiagnosticRelatedInformation (toLocation src o) m | (o, m) <- related]
+  , _data_ = Nothing
+  }
 
 getFileCache :: NormalizedUri -> HandlerM (Either ResponseError FileCache)
 getFileCache nuri = do
   vfs <- liftLsp LSP.getVirtualFiles
-  case Map.lookup nuri (_vfsMap vfs) >>= openVirtualFile of
-    Nothing -> do
-      let fileUri = fromNormalizedUri nuri
-          file = fromMaybe "" $ uriToFilePath fileUri
-      eText <- liftIO $ E.try $ T.readFile file
-      case eText of
-        Left err -> return $ Left $ ResponseError (InR ErrorCodes_InternalError)
-          (T.pack ("IO error: " ++ show (err :: IOError))) Nothing
-        Right text -> elaborate nuri Nothing text
-    Just vf ->
-      elaborate nuri (Just $ _lsp_version vf) (Rope.toText $ _file_text vf)
-  where
-    elaborate uri' version' str' = do
-      let larr = getLines str'
-          fileUri = fromNormalizedUri uri'
-          file = fromMaybe "" $ uriToFilePath fileUri
-          isMM0 = T.isSuffixOf "mm0" (getUri fileUri)
-          (errs, _, ast) = CP.parseAST file str'
+  text <- case Map.lookup nuri (_vfsMap vfs) >>= openVirtualFile of
+    Just vf -> return $ Right $ Rope.toText $ _file_text vf
+    Nothing -> liftIO $ E.try $ T.readFile $ fromMaybe "" $ uriToFilePath $ fromNormalizedUri nuri
+  case text of
+    Left err -> return $ Left $ ResponseError (InR ErrorCodes_InternalError)
+      (T.pack ("IO error: " ++ show (err :: IOError))) Nothing
+    Right str -> Right <$> liftIO (elaborateText nuri str)
 
-      (errs', env) <- liftIO $ CE.elaborate
-        (CE.ElabConfig isMM0 True False file (\_ -> return $ Left "imports not supported"))
-        (CE.toElabError def file <$> errs) ast
-
-      let fc = FC str' larr ast (toSpans env <$> ast) env
-      return $ Right fc
-
-getCompletions :: NormalizedUri -> Position -> HandlerM (Either ResponseError [CompletionItem])
-getCompletions nuri pos = do
-  vfs <- liftLsp LSP.getVirtualFiles
-  case Map.lookup nuri (_vfsMap vfs) >>= openVirtualFile of
-    Nothing -> return $ Left $ ResponseError (InR ErrorCodes_InternalError) "could not get file data" Nothing
-    Just vf -> do
-      let fileUri = fromNormalizedUri nuri
-          file = fromMaybe "" $ uriToFilePath fileUri
-          str = Rope.toText $ _file_text vf
-          larr = getLines str
-          isMM0 = T.isSuffixOf "mm0" (getUri fileUri)
-          (errs, _, ast) = CP.parseAST file str
-
-      case markPosition (toOffset larr pos) ast of
-        Nothing -> return $ Right []
-        Just ast' -> do
-          (errs', env) <- liftIO $ CE.elaborate
-            (CE.ElabConfig isMM0 True True file (\_ -> return $ Left "imports not supported"))
-            (CE.toElabError def file <$> errs) ast'
-
-          symbols <- liftIO $ getSymbols larr file env
-          return $ Right $ map toCompletionItem symbols
+getCompletions :: NormalizedUri -> HandlerM (Either ResponseError [CompletionItem])
+getCompletions nuri = getFileCache nuri >>= traverse (fmap (map toCompletionItem) . liftIO . getSymbols)
   where
     toCompletionItem (DocumentSymbol x det sk _ _ _ _ _) =
       CompletionItem
@@ -393,53 +327,39 @@ getCompletions nuri pos = do
     toCIK SymbolKind_TypeParameter = CompletionItemKind_TypeParameter
     toCIK _ = CompletionItemKind_Value
 
-makeHover :: CE.Env -> Range -> CA.Span CA.Stmt -> PosInfo -> Maybe Hover
-makeHover env range stmt (PosInfo t pi') = case pi' of
-  PISort -> do
-    (_, (_, _, (o, _)), sd) <- H.lookup t (CE.eSorts env)
-    Just $ code $ ppStmt $ CA.Sort o t sd
-  PIVar (Just bi) -> Just $ code $ ppBinder bi
-  PIVar Nothing -> do
-    CA.Span _ (CA.Decl _ _ _ st _ _ _) <- return stmt
-    bis <- H.lookup st (CE.eDecls env) <&> \case
-      (_, _, CE.DTerm bis _, _) -> bis
-      (_, _, CE.DAxiom bis _ _, _) -> bis
-      (_, _, CE.DDef _ bis _ _, _) -> bis
-      (_, _, CE.DTheorem _ bis _ _ _, _) -> bis
-    bi:_ <- return $ filter (\bi -> CE.binderName bi == t) bis
-    Just $ code $ ppPBinder bi
-  PITerm -> do
-    (_, _, d, _) <- H.lookup t (CE.eDecls env)
-    Just $ code $ ppDecl env t d
-  PIAtom True (Just bi) -> Just $ code $ ppBinder bi
-  PIAtom True Nothing -> do
-    (_, _, d, _) <- H.lookup t (CE.eDecls env)
-    Just $ code $ ppDecl env t d
-  _ -> Nothing
+makeHover :: FileCache -> Stmt -> PosInfo -> IO (Maybe Hover)
+makeHover fc stmt (PosInfo sp x info) = fmap (hover . code) <$> case info of
+  SortInfo -> return $ showSort <$> H.lookup x (eSorts env)
+  VarInfo b -> return $ Just $ fromMaybe (showBinder src b) $ do
+    CA.Decl d <- Just (stKind (last (CA.nested stmt)))
+    args <- declArgs <$> H.lookup (CA.nText (CA.dName d)) (eDecls env)
+    showVar args x
+  TermInfo -> decl
+  AtomInfo True -> decl
+  _ -> return Nothing
   where
-    hover ms = Hover (InL $ MarkupContent MarkupKind_Markdown ms) (Just range)
-    code = hover . ("```mm0\n" <>) . (<> "\n```") . render'
+  src = fcSource fc
+  env = fcEnv fc
+  decl = traverse (showDecl (newPretty env src)) (H.lookup x (eDecls env))
+  declArgs = \case
+    CE.TermD t -> CE.tArgs t
+    CE.ThmD t -> CE.thArgs t
+  hover ms = Hover (InL $ MarkupContent MarkupKind_Markdown ms) (Just (toRange src sp))
+  code s = "```mm0\n" <> s <> "\n```"
 
-goToDefinition :: Lines -> CE.Env -> Uri -> PosInfo -> [Location]
-goToDefinition larr env uri (PosInfo t pi') = case pi' of
-  PISort -> maybeToList $
-    H.lookup t (CE.eSorts env) <&> \(_, (p, _, rx), _) -> toLoc (p, rx)
-  PIVar bi -> maybeToList $ binderLoc <$> bi
-  PITerm -> maybeToList $
-    H.lookup t (CE.eDecls env) <&> \(_, (p, _, rx), _, _) -> toLoc (p, rx)
-  PIAtom b obi ->
-    (case (b, obi) of
-      (True, Just bi) -> [binderLoc bi]
-      (True, Nothing) -> maybeToList $
-        H.lookup t (CE.eDecls env) <&> \(_, (p, _, rx), _, _) -> toLoc (p, rx)
-      _ -> []) ++
-    maybeToList (
-      H.lookup t (CE.eLispNames env) >>= fst <&> \(p, _, rx) -> toLoc (p, rx))
-  PIFile -> maybeToList $ flip Location (Range pos0 pos0) <$> relativeUri t uri
+goToDefinition :: FileCache -> Uri -> PosInfo -> [Location]
+goToDefinition fc uri (PosInfo _ x info) = case info of
+  SortInfo -> maybeToList $ toLocation src . CE.sSpan <$> H.lookup x (eSorts env)
+  VarInfo b -> [Location uri (toRange src (binderSpan b))]
+  TermInfo -> decl
+  AtomInfo quoted -> [l | quoted, l <- decl] ++
+    maybeToList (H.lookup x (eLisp env) >>= ldSource <&> toLocation src . fst)
+  FileInfo -> maybeToList $ flip Location (Range pos0 pos0) <$> relativeUri x uri
   where
-    toLoc = toLocation larr
-    binderLoc (CA.Binder o _ _) = Location uri (toRange larr o)
-    pos0 = Position 0 0
+  src = fcSource fc
+  env = fcEnv fc
+  decl = maybeToList $ toLocation src . CE.declSpan <$> H.lookup x (eDecls env)
+  pos0 = Position 0 0
 
 relativeUri :: T.Text -> Uri -> Maybe Uri
 relativeUri t (Uri uri) = do
@@ -447,39 +367,33 @@ relativeUri t (Uri uri) = do
   absUri <- parseURI $ T.unpack uri
   return $ Uri $ T.pack $ show $ relUri `relativeTo` absUri
 
-getSymbols :: Lines -> FilePath -> CE.Env -> IO [DocumentSymbol]
-getSymbols larr doc env = do
-  let mkDS x det (p, rd, rx) sk = (p, DocumentSymbol x det sk Nothing Nothing
-        (toRange larr rd) (toRange larr rx) Nothing)
-  v <- VD.unsafeFreeze (CE.eLispData env)
-  l1 <- flip mapMaybeM (H.toList (CE.eLispNames env)) $ \(x, (o, n)) -> do
-    ty <- CE.unRefIO (v V.! n) <&> \case
-      CE.Atom {} -> Just SymbolKind_Constant
-      CE.List {} -> Just SymbolKind_Array
-      CE.DottedList {} -> Just SymbolKind_Object
-      CE.Number {} -> Just SymbolKind_Number
-      CE.String {} -> Just SymbolKind_String
-      CE.UnparsedFormula {} -> Just SymbolKind_String
-      CE.Bool {} -> Just SymbolKind_Boolean
-      CE.Syntax {} -> Just SymbolKind_Event
-      CE.Undef {} -> Nothing
-      CE.Proc {} -> Just SymbolKind_Function
-      CE.AtomMap {} -> Just SymbolKind_Object
-      CE.Ref {} -> undefined
-      CE.MVar {} -> Just SymbolKind_Constant
-      CE.Goal {} -> Just SymbolKind_Constant
-    return $ liftM2 (mkDS x Nothing) o ty
-  let l2 = H.toList (CE.eSorts env) <&> \(x, (_, r, _)) -> mkDS x Nothing r SymbolKind_Class
-  let l3 = H.toList (CE.eDecls env) <&> \(x, (_, r, d, _)) ->
-        mkDS x (Just (renderNoBreak (ppDeclType env d))) r $ case d of
-          CE.DTerm {} -> SymbolKind_Constructor
-          CE.DDef {} -> SymbolKind_Constructor
-          CE.DAxiom {} -> SymbolKind_Method
-          CE.DTheorem {} -> SymbolKind_Method
-  return $ sortOn (\ds -> ds ^. L.selectionRange . L.start) $
-    mapMaybe (\(p, ds) -> if p == doc then Just ds else Nothing) (l1 ++ l2 ++ l3)
+getSymbols :: FileCache -> IO [DocumentSymbol]
+getSymbols fc = do
+  globals <- forM (H.toList (eLisp env)) $ \(x, d) -> do
+    kind <- lispKind <$> CL.unwrap (ldValue d)
+    return $ symbol x Nothing <$> ldSource d <*> kind
+  decls <- forM (H.toList (eDecls env)) $ \(x, d) -> do
+    ty <- showDeclType (newPretty env src) d
+    return $ case d of
+      CE.TermD t -> symbol x (Just ty) (CE.tSpan t, CE.tFull t) SymbolKind_Constructor
+      CE.ThmD t -> symbol x (Just ty) (CE.thSpan t, CE.thFull t) SymbolKind_Method
+  let sorts = [symbol x Nothing (CE.sSpan s, CE.sFull s) SymbolKind_Class | (x, s) <- H.toList (eSorts env)]
+  return $ sortOn (\ds -> ds ^. L.selectionRange . L.start) (catMaybes globals ++ sorts ++ decls)
+  where
+  src = fcSource fc
+  env = fcEnv fc
+  symbol x det (FileSpan _ sp, full) kind =
+    DocumentSymbol x det kind Nothing Nothing (toRange src full) (toRange src sp) Nothing
 
-isOutdated :: Maybe Int32 -> Maybe Int32 -> Bool
-isOutdated (Just n) (Just v) = v <= n
-isOutdated _ Nothing = True
-isOutdated _ _ = False
+lispKind :: CL.LispVal -> Maybe SymbolKind
+lispKind = \case
+  CL.List _ -> Just SymbolKind_Array
+  CL.DottedList _ _ -> Just SymbolKind_Object
+  CL.Number _ -> Just SymbolKind_Number
+  CL.String _ -> Just SymbolKind_String
+  CL.Bool _ -> Just SymbolKind_Boolean
+  CL.Syntax _ -> Just SymbolKind_Event
+  CL.Undef -> Nothing
+  CL.Proc _ -> Just SymbolKind_Function
+  CL.AtomMap _ -> Just SymbolKind_Object
+  _ -> Just SymbolKind_Constant

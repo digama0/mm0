@@ -266,13 +266,17 @@ jobs:
   tests:
     name: Tests
     runs-on: ubuntu-latest
-    needs: build-mm0-rs
+    needs: [build-mm0-rs, build-mm0-hs]
     steps:
       - uses: actions/checkout@v4
       - run: mkdir -p "$GITHUB_WORKSPACE/bin"
       - uses: actions/download-artifact@v4
         with:
           name: mm0-rs
+          path: ./bin
+      - uses: actions/download-artifact@v4
+        with:
+          name: mm0-hs
           path: ./bin
       - working-directory: mm0-c
         run: gcc main.c -O2 -Wall -o $GITHUB_WORKSPACE/bin/mm0-c
@@ -284,7 +288,7 @@ jobs:
         run: gcc main.c -O2 -Wall -DNO_PARSER -o $GITHUB_WORKSPACE/bin/mm0-c-np
       - working-directory: bin
         run: |
-          chmod +x mm0-rs
+          chmod +x mm0-rs mm0-hs
           echo "$GITHUB_WORKSPACE/bin" >> $GITHUB_PATH
       - name: Install qemu-user
         run: |
@@ -349,7 +353,15 @@ jobs:
           restore-keys: ${{ runner.os }}-stack-work-
       - name: Build and test mm0-hs
         working-directory: mm0-hs
-        run: stack test --install-ghc
+        run: |
+          stack test --install-ghc
+          mkdir -p "$GITHUB_WORKSPACE/bin"
+          cp "$(stack path --local-install-root)/bin/mm0-hs" "$GITHUB_WORKSPACE/bin/"
+      # The integration tests compare this with mm0-rs.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mm0-hs
+          path: bin/mm0-hs
   mm0-js-unit:
     name: mm0-js unit
     runs-on: ubuntu-latest

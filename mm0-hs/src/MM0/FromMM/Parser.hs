@@ -107,7 +107,10 @@ addHyp x h vs = do
 mkFrame :: Fmla -> FromMMM (Frame, M.Map Var Int)
 mkFrame f = do
   t <- get
-  let sc@((_, _, vs) : _) = mScope t
+  let sc = mScope t
+      vs = case sc of
+        (_, _, vs1) : _ -> vs1
+        [] -> S.empty
   vs' <- fmlaVHyps f
   return $ mapSnd fst $ build (mDB t) (S.union vs vs') sc ([], S.empty)
 
@@ -347,7 +350,7 @@ parseJ (t : ss) = case T.unpack t of
     [(L.Ident x, s')] -> JKeyword (T.pack x) (parseJ (T.pack s' : ss))
     [(L.Punc x, s')] -> JKeyword (T.pack x) (parseJ (T.pack s' : ss))
     [(L.Symbol x, s')] -> JKeyword (T.pack x) (parseJ (T.pack s' : ss))
-    _ -> JError ("parse failed \"" ++ s ++ "\"" ++ T.unpack (head ss))
+    _ -> JError ("parse failed \"" ++ s ++ "\"" ++ T.unpack (T.concat (take 1 ss)))
 
 getManyJ :: String -> JComment -> ([T.Text] -> FromMMM ()) -> FromMMM ()
 getManyJ name j f = go j id where

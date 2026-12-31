@@ -1,6 +1,9 @@
-#!/bin/sh
-# Runs all tests. Run this from the tests/ directory;
-# you need mm0-rs and mm0-c to be on your path.
+#!/usr/bin/env bash
+# Runs all tests. You need mm0-rs, mm0-hs and mm0-c to be on your path, or set
+# MM0_RS, MM0_HS and MM0_C.
+#
+# Tests of the compilers are run with both mm0-rs and mm0-hs, which have to print
+# the same messages as well as have the expected result. See parity.sh.
 #
 # The x86 spec suite additionally wants python3, objdump and a C compiler, and
 # will use qemu-x86_64 as a second runtime oracle if it is installed. It is run
@@ -11,87 +14,68 @@ set -euo pipefail
 
 cd "$(dirname "$0")" || exit 1
 
-escape=$(printf '\033')
-red="$escape[0;31m"
-green="$escape[0;32m"
-cyan="$escape[0;36m"
-white="$escape[0;97m"
-bold="$escape[1m"
-off="$escape[0m"
+. ./parity.sh
 
 # set to 1 if any test fails
 exit_code=0
 
+# Usage: run_test CMD PREFIX TEST EXT EXPECTED-CODES
+#
+# Runs a test that involves a single program.
 run_test() {
-  local cmd=$1 pfx=$2 dir=${3%/*} test=${3##*/} ext=$4 expect=$5
-  local output status is_ok i
+  local cmd=$1 label="$2${3%/*}/${white}${3##*/}${off}.$4" expect=$5 output status=0
+  output=$($cmd "$3" 2>&1) || status=$?
+  case " $expect " in
+    *" $status "*)
+      if [ "$status" -eq 0 ]; then echo "✅ $label (${green}passed${off})"
+      else echo "✅ $label (${red}failed${off})"; fi ;;
+    *)
+      echo "❌ $label (exit code $status)"
+      echo "---------------------------------------"
+      echo "$output"
+      echo "---------------------------------------"
+      exit_code=1 ;;
+  esac
+}
 
-  echo -n "  test $pfx$dir/${white}$test${off}.$ext: "
-
-  # Initialize status, run command, and capture exit code safely under 'set -e'
-  status=0
-  output=$($cmd "$dir/$test" 2>&1) || status=$?
-
-  is_ok=0
-  for i in $expect; do
-    if [ "$status" -eq "$i" ]; then
-      is_ok=1
-      break
-    fi
+# Usage: run_both RUNNER PREFIX GROUP EXT EXPECT
+#
+# Runs all of the tests in a directory with both compilers.
+run_both() {
+  local test
+  for test in "$3"/*."$4"; do
+    [ -e "$test" ] || continue
+    test=${test%.*}
+    check_parity "$2$3/${white}${test##*/}${off}.$4" "$5" "$1" "$test" || exit_code=1
   done
-
-  if [ "$is_ok" -eq 0 ]; then
-    echo "${red}failed${off} (exit code = $status)"
-    echo "---------------------------------------"
-    echo "$output"
-    echo "---------------------------------------"
-    echo ""
-    exit_code=1
-  else
-    echo "${green}ok${off}"
-  fi
+  echo
 }
 
 print_section() {
   echo "${cyan}--- $1 ---${off}"
 }
 
+require "$MM0_RS" "$MM0_HS" "${MM0_C:-mm0-c}"
+
 # --- mm0_mmu section ---
 if [ -d mm0_mmu ]; then
   cd mm0_mmu
 
-  print_section "mm0_mmu: pass (mm0-rs)"
-  for test in pass/*.mm0; do
-    [ -e "$test" ] || continue
-    run_test ./run-mm0-rs.sh mm0_mmu/ "${test%.*}" mm0 0
-  done
-  echo
+  print_section "mm0_mmu: pass"
+  run_both ./run-mm0.sh mm0_mmu/ pass mm0 pass
 
-  print_section "mm0_mmu: pass (mm0-hs)"
-  for test in pass/*.mm0; do
-    [ -e "$test" ] || continue
-    run_test ./run-mm0-hs.sh mm0_mmu/ "${test%.*}" mm0 0
-  done
-  echo
+  print_section "mm0_mmu: fail"
+  run_both ./run-mm0.sh mm0_mmu/ fail mm0 fail
 
-  print_section "mm0_mmu: fail (mm0-rs)"
-  for test in fail/*.mm0; do
-    [ -e "$test" ] || continue
-    run_test ./run-mm0-rs.sh mm0_mmu/ "${test%.*}" mm0 "1 2 255"
-  done
-  echo
+  print_section "mm0_mmu: run"
+  run_both ./run-mm0.sh mm0_mmu/ run mm0 any
 
-  print_section "mm0_mmu: fail (mm0-hs)"
-  for test in fail/*.mm0; do
-    [ -e "$test" ] || continue
-    run_test ./run-mm0-hs.sh mm0_mmu/ "${test%.*}" mm0 "1 2 255"
+  print_section "mm0_mmu: verify (mm0-hs verifier)"
+  for test in pass/*.mmu; do
+    run_test "./run-mm0.sh verify" mm0_mmu/ "${test%.*}" mmu 0
   done
-  echo
-
-  print_section "mm0_mmu: run (mm0-rs)"
-  for test in run/*.mm0; do
-    [ -e "$test" ] || continue
-    run_test ./run-mm0-rs.sh mm0_mmu/ "${test%.*}" mm0 "0 1 2 255"
+  for test in fail/*.mmu; do
+    run_test "./run-mm0.sh verify" mm0_mmu/ "${test%.*}" mmu "1 2 255"
   done
   echo
 
@@ -102,19 +86,8 @@ fi
 if [ -d mm1 ]; then
   cd mm1
 
-  print_section "mm1: pass (mm1-rs)"
-  for test in pass/*.mm1; do
-    [ -e "$test" ] || continue
-    run_test ./run.sh mm1/ "${test%.*}" mm1 0
-  done
-  echo
-
-  print_section "mm1: pass (mm1-hs)"
-  for test in pass/*.mm1; do
-    [ -e "$test" ] || continue
-    run_test ./run-hs.sh mm1/ "${test%.*}" mm1 0
-  done
-  echo
+  print_section "mm1: pass"
+  run_both ./run.sh mm1/ pass mm1 pass
 
   cd ..
 fi
@@ -123,7 +96,7 @@ fi
 if [ -d mmb ]; then
   cd mmb
 
-  print_section "mmb: run (mmb-rs)"
+  print_section "mmb: run (mm0-c)"
   for test in run/*.mmb; do
     [ -e "$test" ] || continue
     run_test ./run.sh mmb/ "${test%.*}" mmb "0 1 2 3 4 255"

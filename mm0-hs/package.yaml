@@ -101,3 +101,7 @@ tests:
     - -rtsopts
     - -with-rtsopts=-N
     - -Wall
+    # The main module of the executable is also in src
+    when:
+    - condition: false
+      other-modules: Main

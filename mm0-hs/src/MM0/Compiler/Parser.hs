@@ -1,402 +1,625 @@
-{-# LANGUAGE ScopedTypeVariables #-}
-{-# OPTIONS_GHC -Wno-unrecognised-pragmas #-}
-{-# HLINT ignore "Redundant <$>" #-}
-module MM0.Compiler.Parser (parseAST, runParser, PosState(..),
-  ParseError, Parser, errorOffset, initialPosState, atPos,
-  lispVal, identStart, identRest) where
+{-# LANGUAGE MultiWayIf #-}
+-- | The parser for the command language of MM0 and MM1, with error recovery.
+module MM0.Compiler.Parser (
+  parseAST,
+  -- * Parsing pieces of a file
+  P, runParserAt, failAt, failHere, warning, peek, peekAt, advance, position, setPosition,
+  lookahead, optional', spanText, sexpr, identStart, identRest, isSpace) where
 
-import Prelude hiding (span)
-import Control.Applicative hiding (many, some, (<|>), Const)
-import Control.Monad (liftM3, liftM4, void)
-import Control.Monad.State.Class
-import qualified Control.Monad.Trans.State as ST
-import Data.Void
-import Data.Char
+import Control.Monad
+import Data.Char (isAlpha, isAscii, isDigit, isHexDigit, digitToInt)
 import Data.Maybe
-import Data.List.NonEmpty (NonEmpty(..))
-import Text.Megaparsec hiding (runParser, runParser', ParseError, unPos)
-import qualified Text.Megaparsec as MT
-import Text.Megaparsec.Char
-import Text.Megaparsec.State (Layout(..))
+import qualified Data.ByteString.Char8 as B
+import qualified Data.ByteString.Unsafe as B (unsafeIndex)
+import qualified Data.ByteString.Internal as B (w2c)
 import qualified Data.Set as S
-import qualified Data.Vector as V
 import qualified Data.Text as T
-import qualified TextBuilder as TB
-import qualified Text.Megaparsec.Char.Lexer as L
 import MM0.Compiler.AST
-import MM0.Util
+import MM0.Compiler.Source
 
--- TODO: This should be in Megaparsec
-initialPosState :: String -> s -> PosState s
-initialPosState name s = PosState s 0 (initialPos name) (mkPos 2) "" (Layout 0 0 0)
+data PState = PState {
+  psIndex :: !Offset,
+  -- | Where the last command keyword was seen inside of an unfinished statement.
+  psRestart :: !(Maybe Offset),
+  -- | Errors that did not stop parsing, in reverse order.
+  psErrors :: [Diagnostic] }
 
-type ParseError = MT.ParseError T.Text Void
-type Parser = ParsecT Void T.Text (ST.State [ParseError])
+data Result a = Ok a !PState | Failed Diagnostic !PState
 
-runParser :: Parser a -> String -> Offset -> T.Text -> ([ParseError], Offset, Maybe a)
-runParser p n o s =
-  let m = setOffset o >> liftA2 (,) p getOffset in
-  case ST.runState (runParserT m n s) [] of
-    (Left (ParseErrorBundle (l :| ls) pos), errs) ->
-      (l : ls ++ errs, pstateOffset pos, Nothing)
-    (Right (a, o'), errs) -> (errs, o', Just a)
+-- | A parser that keeps its state when it fails, so that it is possible to recover.
+newtype P a = P { runP :: B.ByteString -> PState -> Result a }
 
-parseAST :: String -> T.Text -> ([ParseError], Offset, AST)
-parseAST n t = mapThd3 fromJust $ runParser (sc *> (V.fromList <$> stmts)) n 0 t where
-  stmts = ([] <$ eof) <|> do
-    res <- withRecovery
-      (fmap (maybe (Just Nothing) (const Nothing)) . recoverToSemi')
-      ((do
-        o <- getOffset <* kw "exit"
-        semi >> failAt o "early exit on 'exit' command"
-        return (Just Nothing)) <|>
-      (fmap Just <$> spanStmt))
-    case res of
-      Just (Just st) -> (st :) <$> stmts
-      Just Nothing -> return []
-      Nothing -> stmts
+instance Functor P where fmap = liftM
+instance Applicative P where
+  pure a = P $ \_ s -> Ok a s
+  (<*>) = ap
+instance Monad P where
+  P m >>= f = P $ \src s -> case m src s of
+    Ok a s' -> runP (f a) src s'
+    Failed e s' -> Failed e s'
 
-nonFatal :: ParseError -> Parser ()
-nonFatal e = modify (e :)
+-- | Run a parser in the middle of a file, returning its result and the errors it recovered from.
+runParserAt :: Source -> Offset -> P a -> (Either Diagnostic a, [Diagnostic])
+runParserAt (Source src _) o p = case runP p src (PState o (Just 0) []) of
+  Ok a s -> (Right a, reverse (psErrors s))
+  Failed e s -> (Left e, reverse (psErrors s))
 
-failAt :: Int -> String -> Parser ()
-failAt o s = nonFatal $ FancyError o (S.singleton (ErrorFail s))
+failAt :: Span -> T.Text -> P a
+failAt sp msg = P $ \_ s -> Failed (errorAt sp msg) s
 
-sc :: Parser ()
-sc = L.space space1 (L.skipLineComment "--") empty
+failHere :: T.Text -> P a
+failHere msg = position >>= \i -> failAt (Span i i) msg
 
-lexeme :: Parser a -> Parser a
-lexeme = L.lexeme sc
+report :: Diagnostic -> P ()
+report e = P $ \_ s -> Ok () s {psErrors = e : psErrors s}
 
-symbol :: T.Text -> Parser ()
-symbol = void . L.symbol sc
+warning :: Span -> T.Text -> P ()
+warning sp = report . warnAt sp
 
-semi :: Parser ()
-semi = symbol ";"
+reportHere :: T.Text -> P ()
+reportHere msg = position >>= \i -> report (errorAt (Span i i) msg)
 
-parens :: Parser a -> Parser a
-parens = between (symbol "(") (symbol ")")
+position :: P Offset
+position = P $ \_ s -> Ok (psIndex s) s
 
-spanBracket :: T.Text -> T.Text -> Parser a -> Parser (Span a)
-spanBracket l r p = liftA3 (\o1 a o2 -> Span (o1, o2 + 1) a)
-  (getOffset <* symbol l) p (getOffset <* symbol r)
+setPosition :: Offset -> P ()
+setPosition i = P $ \_ s -> Ok () s {psIndex = i}
 
-braces :: Parser a -> Parser a
-braces = between (symbol "{") (symbol "}")
+advance :: Int -> P ()
+advance n = P $ \_ s -> Ok () s {psIndex = psIndex s + n}
 
-kw :: T.Text -> Parser ()
-kw w = lexeme $ try $ string w *> notFollowedBy alphaNumChar
+getRestart :: P (Maybe Offset)
+getRestart = P $ \_ s -> Ok (psRestart s) s
 
-okw :: T.Text -> Parser Bool
-okw w = isJust <$> optional (kw w)
+setRestart :: Maybe Offset -> P ()
+setRestart r = P $ \_ s -> Ok () s {psRestart = r}
 
-atPos :: Parser a -> Parser (AtPos a)
-atPos = liftA2 AtPos getOffset
+peekAt :: Int -> P (Maybe Char)
+peekAt k = P $ \src s -> let i = psIndex s + k in
+  Ok (if i < B.length src then Just (B.w2c (B.unsafeIndex src i)) else Nothing) s
 
-span :: Parser a -> Parser (Span a)
-span p = liftA3 (\o1 a o2 -> Span (o1, o2) a) getOffset p getOffset
+peek :: P (Maybe Char)
+peek = peekAt 0
 
-mSpan :: Parser (Maybe (a, Offset)) -> Parser (Maybe (Span a))
-mSpan = liftA2 (fmap . (\o (a, o2) -> Span (o, o2) a)) getOffset
+-- | The rest of the input.
+remaining :: P B.ByteString
+remaining = P $ \src s -> Ok (B.drop (psIndex s) src) s
 
-spanStmt :: Parser (Maybe (Span Stmt))
-spanStmt = sortStmt <|> declStmt <|> thmsStmt <|>
-  mSpan (fmap (mapFst Notation) <$> notation) <|>
-  mSpan (fmap (mapFst Inout) <$> inout) <|>
-  annot <|> doStmt <|> importStmt
+spanBytes :: Span -> P B.ByteString
+spanBytes (Span a b) = P $ \src s -> Ok (B.take (b - a) (B.drop a src)) s
 
-identStart :: Char -> Bool
-identStart c = isAlpha c || c == '_'
+spanText :: Span -> P T.Text
+spanText = fmap decode . spanBytes
 
-identRest :: Char -> Bool
-identRest c = isAlphaNum c || c == '_'
+-- | Run a parser without consuming input.
+lookahead :: P a -> P a
+lookahead p = do i <- position; p <* setPosition i
 
-ident_' :: Parser T.Text
-ident_' = liftA2 T.cons (satisfy identStart)
-  (takeWhileP (Just "identifier char") identRest)
+-- | Turn failure into 'Nothing'. The failed parser may have consumed input.
+optional' :: P a -> P (Maybe a)
+optional' (P m) = P $ \src s -> case m src s of
+  Ok a s' -> Ok (Just a) s'
+  Failed _ s' -> Ok Nothing s'
 
-ident_ :: Parser T.Text
-ident_ = lexeme ident_'
+attempt :: P a -> P (Either Diagnostic a)
+attempt (P m) = P $ \src s -> case m src s of
+  Ok a s' -> Ok (Right a) s'
+  Failed e s' -> Ok (Left e) s'
 
-ident :: Parser T.Text
-ident = ident_ >>= \case "_" -> empty; i -> return i
+-- | Parse as if the file ended at the given position.
+truncatedAt :: Offset -> P a -> P a
+truncatedAt end (P m) = P $ \src s -> m (B.take end src) s
 
-ident' :: Parser T.Text
-ident' = ident_' >>= \case "_" -> empty; i -> return i
+takeWhileP :: (Char -> Bool) -> P Span
+takeWhileP f = do
+  i <- position
+  n <- B.length . B.takeWhile f <$> remaining
+  Span i (i + n) <$ advance n
 
-recoverToSemi' :: ParseError -> Parser (Maybe ())
-recoverToSemi' err = takeWhileP Nothing (/= ';') >> optional semi <* nonFatal err
+-- Lexical structure
 
-recoverToSemi :: a -> ParseError -> Parser a
-recoverToSemi a err = takeWhileP Nothing (/= ';') >> semi >> a <$ nonFatal err
+identStart, identRest, lispIdent, isSpace :: Char -> Bool
+identStart c = isAscii c && isAlpha c || c == '_'
+identRest c = identStart c || isDigit c
+lispIdent c = identRest c || c `B.elem` "!%&*/:<=>?^~+-.@"
+isSpace c = c == ' ' || c == '\n'
 
-commit' :: Parser (Maybe a) -> Parser (Maybe (a, Offset))
-commit' p = withRecovery (recoverToSemi Nothing)
-  (liftA2 (\a o -> (, o+1) <$> a) p getOffset <* semi)
+ws :: P ()
+ws = peek >>= \case
+  Just c | isSpace c -> advance 1 >> ws
+  Just '\t' -> do
+    sp <- takeWhileP (== '\t')
+    report (errorAt sp "tabs are not permitted in MM0 files") >> ws
+  Just '\r' -> do
+    i <- position
+    advance 1
+    report (errorAt (Span i (i + 1))
+      "carriage return (windows style newlines) are not permitted in MM0 files")
+    ws
+  Just '-' -> do
+    rest <- remaining
+    when ("--" `B.isPrefixOf` rest && not ("--|" `B.isPrefixOf` rest)) $ do
+      _ <- takeWhileP (/= '\n')
+      advance 1
+      clampPosition >> ws
+  _ -> return ()
 
-commit :: Parser a -> Parser (Maybe (a, Offset))
-commit p = commit' (Just <$> p)
+clampPosition :: P ()
+clampPosition = P $ \src s -> Ok () s {psIndex = min (B.length src) (psIndex s)}
 
-toSpan :: (AtPos a, Offset) -> Span a
-toSpan (AtPos o a, o2) = Span (o, o2) a
+-- | Parse a character, returning the position after it.
+char :: Char -> P (Maybe Offset)
+char c = peek >>= \case
+  Just c' | c == c' -> do advance 1; i <- position; Just i <$ ws
+  _ -> return Nothing
 
-sortData :: Parser SortData
-sortData = liftM4 SortData
-  (okw "pure") (okw "strict") (okw "provable") (okw "free")
+has :: Char -> P Bool
+has = fmap isJust . char
 
-sortStmt :: Parser (Maybe (Span Stmt))
-sortStmt = fmap toSpan <$> do
-  sd <- sortData
-  ostmt <- getOffset <* kw "sort"
-  commit $ do
-    o <- getOffset
-    x <- ident
-    return $ AtPos ostmt (Sort o x sd)
+expect :: Char -> P Offset
+expect c = char c >>= maybe (failHere ("expecting '" <> T.singleton c <> "'")) return
 
-constant :: Parser Const
-constant = between (symbol "$") (symbol "$") $
-  liftA2 Const getOffset $
-    lexeme (takeWhileP Nothing (\c -> c /= '$' && not (isSpace c)))
+isKeyword :: T.Text -> Bool
+isKeyword = (`S.member` S.fromList [
+  "sort", "delimiter", "term", "axiom", "theorem", "def", "input", "output", "prefix",
+  "infixl", "infixr", "coercion", "notation", "do", "import", "exit"])
 
-formula' :: Parser Formula
-formula' = between (single '$') (single '$') $
-  liftA2 Formula getOffset (takeWhileP Nothing (/= '$'))
+ident_ :: P (Maybe Name)
+ident_ = peek >>= \case
+  Just c | identStart c -> do
+    sp <- takeWhileP identRest
+    x <- spanText sp
+    r <- getRestart
+    when (isNothing r && isKeyword x) $ setRestart (Just (spStart sp))
+    Just (Name sp x) <$ ws
+  _ -> return Nothing
 
-formula :: Parser Formula
-formula = lexeme formula'
+ident :: P (Maybe Name)
+ident = mfilter ((/= "_") . nText) <$> ident_
 
-depType :: Parser AtDepType
-depType = (\(t:vs) -> AtDepType t vs) <$> some (lexeme (span ident'))
+required :: T.Text -> P (Maybe a) -> P a
+required msg p = p >>= maybe (failHere msg) return
 
-ptype :: Parser Type
-ptype = (TFormula <$> formula) <|> (TType <$> depType)
+name, name_ :: P Name
+name = required "expecting identifier" ident
+name_ = required "expecting identifier" ident_
 
-binder :: Parser [Binder]
-binder = braces (f LBound) <|> parens (f LReg) where
-  f :: (T.Text -> Local) -> Parser [Binder]
-  f bd = liftA2 mk
-    (some (liftA3 (\o m (Span (_, o2) i) -> Span (o, o2) $ local' bd m i)
-      getOffset (optional (symbol ".")) (lexeme (span ident_'))))
-    (optional (symbol ":" *> ptype))
-  local' :: (T.Text -> Local) -> Maybe () -> T.Text -> Local
-  local' _ _ "_" = LAnon
-  local' _ (Just _) x = LDummy x
-  local' g Nothing x = g x
-  mk :: [Span Local] -> Maybe Type -> [Binder]
-  mk [] _ = []
-  mk (Span loc l : ls) ty = Binder loc l ty : mk ls ty
+keyword :: T.Text -> (T.Text -> Maybe a) -> P a
+keyword msg f = required msg ((>>= f . nText) <$> ident_)
 
-binders :: Parser [Binder]
-binders = concat <$> many binder
+-- | Parse consecutive lines of the form @--| text@.
+docComment :: P (Maybe (T.Text, Offset))
+docComment = go [] 0 where
+  go ls end = remaining >>= \rest ->
+    if "--|" `B.isPrefixOf` rest then do
+      advance 3
+      sp <- takeWhileP (/= '\n')
+      advance 1 >> clampPosition
+      end' <- position
+      l <- spanText sp {spEnd = end'}
+      _ <- takeWhileP (== ' ')
+      go (l : ls) end'
+    else if null ls then return Nothing
+    else Just (T.concat (reverse ls), end) <$ ws
 
-declStmt :: Parser (Maybe (Span Stmt))
-declStmt = fmap toSpan <$> do
-  ovis <- getOffset
-  vis <- (Public <$ kw "pub") <|> (Abstract <$ kw "abstract") <|>
-         (Local <$ kw "local") <|> return VisDefault
-  ostmt <- getOffset
-  dk <- (DKTerm <$ kw "term") <|> (DKAxiom <$ kw "axiom") <|>
-        (DKTheorem <$ kw "theorem") <|> (DKDef <$ kw "def")
-  commit' $ do
-    px <- getOffset
-    x <- ident_
+formula :: P (Maybe Formula)
+formula = peek >>= \case
+  Just '$' -> do
+    i <- position
+    n <- B.elemIndex '$' . B.drop 1 <$> remaining
+    case n of
+      Just n' -> do
+        advance (n' + 2)
+        Just (Span i (i + n' + 2)) <$ ws
+      Nothing -> do
+        end <- (i +) . B.length <$> remaining
+        failAt (Span i end) "unclosed formula literal"
+  _ -> return Nothing
+
+string :: P (Span, B.ByteString)
+string = do
+  start <- position
+  c <- peek
+  when (c /= Just '"') $ failHere "expected an string literal"
+  advance 1
+  let
+    next = do c' <- peek; c' <$ advance 1
+    unclosed = do
+      setPosition start
+      end <- (start +) . B.length <$> remaining
+      failAt (Span start end) "unclosed string literal"
+    go acc = next >>= \case
+      Nothing -> unclosed
+      Just '"' -> do
+        end <- position
+        (Span start end, B.pack (reverse acc)) <$ ws
+      Just '\\' -> next >>= \case
+        Nothing -> unclosed
+        Just '\\' -> go ('\\' : acc)
+        Just 'n' -> go ('\n' : acc)
+        Just 'r' -> go ('\r' : acc)
+        Just '"' -> go ('"' : acc)
+        Just x | x `elem` ['x', 'X'] -> do
+          digits <- B.take 2 <$> remaining
+          i <- position
+          case B.unpack digits of
+            [a, b] | isHexDigit a && isHexDigit b -> do
+              advance 2
+              go (toEnum (16 * digitToInt a + digitToInt b) : acc)
+            [_, _] -> do
+              warning (Span (i - 2) (i + 2)) "invalid hex escape"
+              setPosition (i - 1)
+              go ('\\' : acc)
+            _ -> unknown acc
+        _ -> unknown acc
+      Just c' -> go (c' : acc)
+    unknown acc = do
+      i <- position
+      warning (Span (i - 2) i) "unknown escape sequence"
+      setPosition (i - 1)
+      go ('\\' : acc)
+  go []
+
+number :: P (Span, Integer)
+number = do
+  start <- position
+  c <- peek
+  x <- peekAt 1
+  n <- if c == Just '0' && x `elem` [Just 'x', Just 'X'] then do
+      advance 2
+      sp <- takeWhileP isHexDigit
+      when (spanLen sp == 0) $ failHere "expected a number"
+      digits 16 <$> spanBytes sp
+    else do
+      sp <- takeWhileP isDigit
+      when (spanLen sp == 0) $ failHere "expected a number"
+      digits 10 <$> spanBytes sp
+  end <- position
+  (Span start end, n) <$ ws
+  where digits b = B.foldl' (\n d -> b * n + toInteger (digitToInt d)) 0
+
+-- S-expressions
+
+sexpr :: P SExpr
+sexpr = do
+  start <- position
+  docComment >>= \case
+    Just (doc, _) -> do
+      e <- sexpr
+      return $ SExpr (Span start (spEnd (seSpan e))) (SDoc doc e)
+    Nothing -> do
+      e <- sexprDot
+      when (isAtom "." e) $ failAt (seSpan e) "'.' is not a valid s-expression"
+      return e
+
+isAtom :: T.Text -> SExpr -> Bool
+isAtom x e = case seKind e of
+  SAtom y -> x == y
+  _ -> False
+
+-- | Parse an s-expression, or the dot in a dotted list.
+sexprDot :: P SExpr
+sexprDot = do
+  start <- position
+  let
+    quoted q = do
+      advance 1
+      e <- sexpr
+      return $ SExpr (Span start (spEnd (seSpan e)))
+        (SList [SExpr (Span start (start + 1)) (SAtom q), e])
+    list curly c = advance 1 >> ws >> sexprList start curly c
+  peek >>= \case
+    Just '\'' -> quoted "quote"
+    Just ',' -> quoted "unquote"
+    Just '(' -> list False ')'
+    Just '[' -> list False ']'
+    Just '{' -> list True '}'
+    Just '"' -> (\(sp, s) -> SExpr sp (SString s)) <$> string
+    Just '#' -> do
+      advance 1
+      Name (Span a b) k <- name
+      let ret = return . SExpr (Span (a - 1) b)
+      case k of
+        "t" -> ret (SBool True)
+        "f" -> ret (SBool False)
+        "undef" -> ret SUndef
+        _ -> failAt (Span (a - 1) b) ("unknown keyword '" <> k <> "'")
+    Just '$' -> formula >>= \case
+      Just f -> return $ SExpr f (SFormula f)
+      Nothing -> failHere "expected an s-expression"
+    Just c | isDigit c -> (\(sp, n) -> SExpr sp (SNumber n)) <$> number
+    _ -> do
+      sp <- takeWhileP lispIdent
+      when (spanLen sp == 0) $ failHere "expected an s-expression"
+      SExpr sp . SAtom <$> spanText sp <* ws
+
+sexprList :: Offset -> Bool -> Char -> P SExpr
+sexprList start curly c = go [] where
+  finish end es dot = SExpr (Span start end) $
+    dottedList (if curly then curlyTransform start (isNothing dot) es else es) dot
+  go acc = char c >>= \case
+    Just end -> return $ finish end (reverse acc) Nothing
+    Nothing -> do
+      e <- sexprDot
+      if isAtom "." e then do
+        when (null acc) $ failAt (seSpan e) "(. x) partial dotted list is invalid"
+        e' <- sexpr
+        end <- expect c
+        return $ finish end (reverse acc) (Just e')
+      else if not curly && isAtom "@" e then do
+        e' <- sexprList (spStart (seSpan e)) False c
+        return $ SExpr (Span start (spEnd (seSpan e'))) (SList (reverse (e' : acc)))
+      else go (e : acc)
+
+dottedList :: [SExpr] -> Maybe SExpr -> SExprKind
+dottedList es Nothing = SList es
+dottedList es (Just e) = case seKind e of
+  SDottedList es' e' -> SDottedList (es ++ es') e'
+  SList es' -> SList (es ++ es')
+  _ -> SDottedList es e
+
+-- | Interpret @{a op b op c}@ as @(op a b c)@, and other long lists as @(:nfx ...)@.
+curlyTransform :: Offset -> Bool -> [SExpr] -> [SExpr]
+curlyTransform start noDot es@(a : op : rest@(_ : _))
+  | noDot, Just args <- operands rest = op : a : args
+  | otherwise = SExpr (Span start (start + 1)) (SAtom ":nfx") : es
+  where
+  operands [b] = Just [b]
+  operands (b : op' : bs) | sameAtom op op' = (b :) <$> operands bs
+  operands _ = Nothing
+  sameAtom x y = case (seKind x, seKind y) of
+    (SAtom s, SAtom t) -> s == t
+    _ -> False
+curlyTransform _ _ es = es
+
+-- Declarations
+
+modifiers :: P (Modifiers, Maybe Name)
+modifiers = go S.empty where
+  go ms = ident_ >>= \case
+    Just x | Just m <- lookup (nText x) keywords -> do
+      when (m `S.member` ms) $ reportHere "double modifier"
+      go (S.insert m ms)
+    x -> return (ms, x)
+  keywords = [(T.pack (show m), m) | m <- [minBound .. maxBound]]
+
+many' :: P (Maybe a) -> P [a]
+many' p = p >>= maybe (return []) (\a -> (a :) <$> many' p)
+
+type_ :: P Type
+type_ = formula >>= \case
+  Just f -> return (TFormula f)
+  Nothing -> TDep <$> (AtDepType <$> name <*> many' ident)
+
+binderGroup :: P (Maybe [Binder])
+binderGroup = do
+  start <- position
+  curly <- has '{'
+  open <- if curly then return True else has '('
+  if not open then return Nothing else Just <$> do
+    locals <- many' $ has '.' >>= \case
+      True -> Just . (, True) <$> name_
+      False -> fmap (, False) <$> ident_
+    ty <- has ':' >>= \b -> if b then Just <$> type_ else return Nothing
+    sp <- Span start <$> expect (if curly then '}' else ')')
+    case ty of
+      Just (TFormula _) | curly -> failAt sp "formulas must be in regular binders"
+      _ -> return ()
+    let kind (x, dummy)
+          | nText x == "_" = LAnon
+          | dummy = LDummy
+          | curly = LBound
+          | otherwise = LReg
+    return [Binder sp (Just (fst l)) (kind l) ty | l <- locals]
+
+binders :: P [Binder]
+binders = concat <$> many' binderGroup
+
+arrows :: P ([Type], Type)
+arrows = type_ >>= go [] where
+  go acc t = has '>' >>= \case
+    True -> type_ >>= go (t : acc)
+    False -> return (reverse acc, t)
+
+decl :: Modifiers -> Span -> DeclKind -> P Decl
+decl mods sp k = do
+  unless (allowedVisibility k mods) $ failAt sp "invalid modifiers for this keyword"
+  x <- name_
+  bis <- binders
+  (bis2, ty) <- has ':' >>= \case
+    True -> do
+      (tys, t) <- arrows
+      return ([Binder (typeSpan ty) Nothing LAnon (Just ty) | ty <- tys], Just t)
+    False -> return ([], Nothing)
+  val <- has '=' >>= \b -> if b then Just <$> sexpr else return Nothing
+  when (isNothing ty && isNothing val) $ failHere "type or value expected"
+  return $ MkDecl mods k x (bis ++ bis2) ty val
+
+constant :: P Const
+constant = do
+  f <- required "expected a constant" formula
+  let inner = Span (spStart f + 1) (spEnd f - 1)
+  s <- spanBytes inner
+  let (sp, _) = B.span isSpace s
+      s' = B.dropWhileEnd isSpace (B.drop (B.length sp) s)
+      a = spStart inner + B.length sp
+      trim = Span a (a + B.length s')
+  when (B.any isSpace s') $ failAt trim "constant contains embedded whitespace"
+  when (B.null s') $ failAt f "constant is empty"
+  return $ Const f (Name trim (decode s'))
+
+prec :: P Prec
+prec = peek >>= \case
+  Just c | isDigit c -> do
+    (sp, n) <- number
+    when (n >= 2 ^ (32 :: Int)) $ failAt sp "precedence out of range"
+    return $ Prec (fromInteger n)
+  _ -> keyword "expected number or 'max'" $ \x -> PrecMax <$ guard (x == "max")
+
+simpleNota :: NotaKind -> P SimpleNota
+simpleNota k = do
+  x <- name
+  _ <- expect ':'
+  c <- constant
+  keyword "expected 'prec'" $ \w -> guard (w == "prec")
+  MkSimpleNota k x c <$> prec
+
+literals :: P [Literal]
+literals = many' $ has '(' >>= \case
+  True -> do
+    c <- constant
+    _ <- expect ':'
+    p <- prec
+    Just (LConst c p) <$ expect ')'
+  False -> fmap LVar <$> ident
+
+-- | The characters in a delimiter command.
+delimChars :: Formula -> P B.ByteString
+delimChars (Span a b) = do
+  s <- spanBytes (Span (a + 1) (b - 1))
+  go (a + 1) s
+  where
+  go _ "" = return B.empty
+  go o s = do
+    let (sp, s') = B.span isSpace s
+        (tk, rest) = B.break isSpace s'
+        o' = o + B.length sp
+        end = o' + B.length tk
+    when (B.length tk > 1) $
+      report (errorAt (Span o' end) "delimiter must have one character")
+    (tk <>) <$> go end rest
+
+-- Statements
+
+stmt :: P (Maybe Stmt)
+stmt = do
+  start <- position
+  let nestedStmt f end msg = stmt >>= \case
+        Nothing -> failAt (Span start end) msg
+        Just s -> return $ Just $ Stmt (Span start (spEnd (stSpan s))) (f s)
+  docComment >>= \case
+    Just (doc, end) -> nestedStmt (DocComment doc) end "statement expected after doc comment"
+    Nothing -> has '@' >>= \case
+      True -> do
+        e <- sexpr
+        nestedStmt (Annot e) (spEnd (seSpan e)) "statement expected after annotation"
+      False -> do
+        (mods, kw) <- modifiers
+        setRestart Nothing
+        eof <- isNothing <$> peek
+        case kw of
+          Nothing | S.null mods && eof -> return Nothing
+                  | otherwise -> failHere "expected command keyword"
+          Just k -> command start mods k
+
+command :: Offset -> Modifiers -> Name -> P (Maybe Stmt)
+command start mods (Name sp k) = case k of
+  "sort" -> do
+    unless (mods `S.isSubsetOf` sortModifiers) $
+      reportHere "sorts do not take visibility modifiers"
+    x <- name
+    finish $ Sort x (mods `S.intersection` sortModifiers)
+  "delimiter" -> do
+    unless (S.null mods) $ reportHere "'delimiter' does not take modifiers"
+    ls <- required "expected formula" formula >>= delimChars
+    rs <- formula >>= maybe (return ls) delimChars
+    finish $ Delimiter ls rs
+  "term" -> decl mods sp DKTerm >>= finish . Decl
+  "axiom" -> decl mods sp DKAxiom >>= finish . Decl
+  "theorem" -> decl mods sp DKTheorem >>= finish . Decl
+  "def" -> decl mods sp DKDef >>= finish . Decl
+  "input" -> inout Input
+  "output" -> inout Output
+  "prefix" -> nota >> simpleNota NKPrefix >>= finish . SimpleNota
+  "infixl" -> nota >> simpleNota (NKInfix False) >>= finish . SimpleNota
+  "infixr" -> nota >> simpleNota (NKInfix True) >>= finish . SimpleNota
+  "coercion" -> do
+    nota
+    x <- name <* expect ':'
+    from <- name <* expect '>'
+    name >>= finish . Coercion x from
+  "notation" -> do
+    nota
+    x <- name
     bis <- binders
-    ret <- optional (symbol ":" *> sepBy1 ptype (symbol ">"))
-    o <- getOffset
-    val <- optional (symbol "=" *> lispVal)
-    let errs = maybe [] (checkRet dk) ret ++ checkBinders val dk Nothing bis
-    let {errs' = case (val, ret, vis, dk) of
-      (Just _, Just (_:_:_), _, _) ->
-        (o, "Arrow type notation is not allowed with '='." <>
-            " Use anonymous binders '(_ : foo)' instead") : errs
-      (Nothing, Nothing, _, _) -> (o, "Cannot infer return type") : errs
-      (Just _, _, _, DKTerm) -> (o, "A term does not take a definition") : errs
-      (Just _, _, _, DKAxiom) -> (o, "An axiom does not take a proof") : errs
-      (_, Nothing, _, DKTheorem) ->
-        (o, "Inferring theorem statements is not supported") : errs
-      (_, _, Abstract, _) | dk /= DKDef ->
-        (ovis, "Only definitions take the 'abstract' keyword") : errs
-      (_, _, _, DKAxiom) | vis /= VisDefault ->
-        (ovis, "Axioms do not take a visibility modifier (they are always public)") : errs
-      (_, _, _, DKTerm) | vis /= VisDefault ->
-        (ovis, "Terms do not take a visibility modifier (they are always public)") : errs
-      _ -> errs}
-    if null errs' then
-      return $ Just (AtPos ostmt (Decl vis dk px x bis ret val))
-    else Nothing <$ mapM_ (uncurry failAt) errs'
+    ty <- has ':' >>= \b -> if b then Just <$> type_ else return Nothing
+    _ <- expect '='
+    lits <- literals
+    p <- has ':' >>= \case
+      False -> return Nothing
+      True -> do
+        p <- prec
+        fmap (Just . (p, )) $ keyword "expected 'lassoc' or 'rassoc'" $ \case
+          "lassoc" -> Just False
+          "rassoc" -> Just True
+          _ -> Nothing
+    finish $ Notation (GenNota x bis ty lits p)
+  "do" -> do
+    noModifiers "do blocks do not take modifiers"
+    es <- has '{' >>= \case
+      True -> many' $ has '}' >>= \b -> if b then return Nothing else Just <$> sexpr
+      False -> pure <$> sexpr
+    finish $ Do es
+  "import" -> do
+    noModifiers "import statements do not take modifiers"
+    string >>= finish . uncurry Import
+  "exit" -> do
+    noModifiers "exit does not take modifiers"
+    _ <- expect ';'
+    Nothing <$ report (errorAt sp "early exit on 'exit' command")
+  _ -> do
+    setPosition start
+    failAt sp ("unknown command '" <> k <> "'")
   where
+  finish s = Just . (`Stmt` s) . Span start <$> expect ';'
+  noModifiers msg = unless (S.null mods) $ report (errorAt sp msg)
+  nota = noModifiers "notation commands do not take modifiers"
+  inout f = do
+    noModifiers "input/output commands do not take modifiers"
+    x <- name <* expect ':'
+    let go acc = char ';' >>= \case
+          Just end -> return $ Just $ Stmt (Span start end) (f x (reverse acc))
+          Nothing -> sexpr >>= go . (: acc)
+    go []
 
-  checkBinders :: Maybe a -> DeclKind -> Maybe Offset -> [Binder] -> [(Offset, String)]
-  checkBinders _ _ _ [] = []
-  checkBinders val dk _ (Binder (o, _) l (Just (TFormula _)) : bis) | isLCurly l =
-    (o, "Use regular binders for formula hypotheses") :
-    checkBinders val dk (Just o) bis
-  checkBinders val dk _ (Binder (o, _) _ (Just (TFormula _)) : bis) =
-    [(o, "A term/def does not take formula hypotheses") | dk == DKTerm || dk == DKDef] ++
-    checkBinders val dk (Just o) bis
-  checkBinders val dk loff (Binder (o, _) _ Nothing : bis) =
-    [(o, "Cannot infer binder type") | dk == DKTerm] ++
-    checkBinders val dk loff bis
-  checkBinders val dk off (Binder (o2, _) l (Just (TType (AtDepType _ ts))) : bis) =
-    maybe [] (\o ->
-      [(o, "Hypotheses must come after term variables"),
-       (o2, "All term variables must come before all hypotheses")]) off ++
-    [(o2, "Bound variable has dependent type") | isLCurly l && not (null ts)] ++
-    [(o2, "An axiom/theorem does not take dummy variables") |
-      case l of LDummy _ -> isNothing val; _ -> False] ++
-    checkBinders val dk Nothing bis
-
-  checkRet :: DeclKind -> [Type] -> [(Offset, String)]
-  checkRet _ [] = []
-  checkRet dk [t@(TFormula _)] =
-    [(tyOffset t, "A term/def does not return a formula") | dk == DKTerm || dk == DKDef]
-  checkRet dk (t@(TFormula _) : tys) =
-    [(tyOffset t, "A term/def does not take formula hypotheses") | dk == DKTerm || dk == DKDef] ++
-    checkRet dk tys
-  checkRet dk (_ : tys) = checkRet dk tys
-
-thmsStmt :: Parser (Maybe (Span Stmt))
-thmsStmt = mSpan $ kw "theorems" *>
-  commit (liftA2 Theorems binders (symbol "=" *> braces (many lispVal)))
-
-prec :: Parser Prec
-prec = (PrecMax <$ kw "max") <|> (do
-  o <- getOffset
-  n :: Integer <- lexeme L.decimal
-  if n < fromIntegral (maxBound :: Int) then
-    return (Prec (fromIntegral n))
-  else PrecMax <$ failAt o "precedence out of range")
-
-notation :: Parser (Maybe (Notation, Offset))
-notation = delimNota <|> fixNota <|> coeNota <|> genNota where
-
-  delimNota :: Parser (Maybe (Notation, Offset))
-  delimNota = do
-    kw "delimiter"
-    let p = between (single '$') (symbol "$") (space *> delims)
-    commit $ liftA2 Delimiter p (optional p)
-    where
-    delims :: Parser [Char]
-    delims = do
-      o <- getOffset
-      T.unpack <$> takeWhileP (Just "math character") (\c -> c /= '$' && not (isSpace c)) >>= \case
-        [] -> return []
-        [c] -> space >> (c :) <$> delims
-        _ -> do
-          failAt o "multiple character delimiters not supported"
-          space >> delims
-
-  fixNota :: Parser (Maybe (Notation, Offset))
-  fixNota = do
-    mk <- (Prefix <$ kw "prefix") <|>
-      (Infix False <$ kw "infixl") <|> (Infix True <$ kw "infixr")
-    commit $ do
-      mk' <- liftM3 mk getOffset ident (symbol ":" *> constant) <* kw "prec"
-      o <- getOffset
-      mk' <$> prec >>= \case
-        r@(Infix _ _ _ _ PrecMax) -> do
-          failAt o "infix prec max not allowed"
-          return r
-        r -> return r
-
-  coeNota :: Parser (Maybe (Notation, Offset))
-  coeNota = kw "coercion" >> commit
-    (liftM4 Coercion getOffset ident (symbol ":" *> ident) (symbol ">" >> ident))
-
-  genNota :: Parser (Maybe (Notation, Offset))
-  genNota = kw "notation" >> commit
-    (NNotation <$> getOffset <*> ident <*> binders <*>
-      optional (symbol ":" *> ptype) <*>
-      (symbol "=" *> some (atPos $
-        parens (liftA2 NConst constant (symbol ":" *> prec)) <|>
-        (NVar <$> ident))) <*>
-      optional (symbol ":" *> ((,) <$> prec <*>
-        (False <$ kw "lassoc" <|> True <$ kw "rassoc"))))
-
-inout :: Parser (Maybe (Inout, Offset))
-inout = do
-  mk <- (Input <$ kw "input") <|> (Output <$ kw "output")
-  commit $ liftA2 mk ident (many lispVal)
-
-annot :: Parser (Maybe (Span Stmt))
-annot = mSpan (symbol "@" >>
-  liftA2 (fmap . \v s@(Span o _) -> (Annot v s, snd o)) lispVal spanStmt)
-
-doStmt :: Parser (Maybe (Span Stmt))
-doStmt = mSpan (kw "do" >> commit (Do <$>
-  (braces (many lispVal) <|> (: []) <$> lispVal)))
-
-importStmt :: Parser (Maybe (Span Stmt))
-importStmt = mSpan (kw "import" >> commit (Import <$> lexeme (span strLit)))
-
-strLit :: Parser T.Text
-strLit = single '"' *> (TB.toText <$> p) where
-  p = do
-    toks <- TB.text <$>
-      takeWhileP (Just "end of string") (\c -> c /= '\\' && c /= '"')
-    let f from to = single from *> ((TB.char to <>) . (toks <>) <$> p)
-    (toks <$ single '"') <|> (single '\\' *>
-      (f '"' '"' <|> f '\\' '\\' <|> f 'n' '\n' <|> f 'r' '\r'))
-
-lispIdent :: Char -> Bool
-lispIdent c = isAlphaNum c || c `elem` ("!%&*/:<=>?^_~+-.@" :: String)
-
-lispVal :: Parser AtLisp
-lispVal =
-  spanBracket "(" ")" listVal <|>
-  spanBracket "[" "]" listVal <|>
-  (toCurlyList <$> spanBracket "{" "}" listVal) <|>
-  (fmap ANumber <$> lexeme (span L.decimal)) <|>
-  (fmap AString <$> lexeme (span strLit)) <|>
-  (fmap AFormula <$> lexeme (span formula')) <|>
-  liftA2 (\(Span o _) v@(Span (_, o2) _) ->
-    Span (fst o, o2) $ AList [Span o (AAtom False "quote"), v]) (span (single '\'')) lispVal <|>
-  liftA2 (\(Span o _) v@(Span (_, o2) _) ->
-    Span (fst o, o2) $ AList [Span o (AAtom False "unquote"), v]) (span (single ',')) lispVal <|>
-  lexeme (span (single '#' *> takeWhileP (Just "identifier char") lispIdent >>= hashAtom)) <|>
-  lexeme (span (takeWhileP (Just "identifier char") lispIdent >>= atom))
-
-listVal :: Parser LispAST
-listVal =
-  (symbol "@" *> ((\e -> AList [e]) <$> span listVal)) <|>
-  listVal1 <|> return (AList [])
+-- | Parse a statement, skipping over text that does not parse.
+stmtRecover :: P (Maybe Stmt)
+stmtRecover = do
+  start <- position
+  setRestart Nothing
+  attempt stmt >>= \case
+    Right s -> return s
+    Left e -> restart start >>= \case
+      Just s -> return s
+      Nothing -> report e >> skip False >> stmtRecover
   where
-  listVal1 = lispVal >>= \l ->
-    try (cons l <$> listVal) <|>
-    (ADottedList l [] <$> (symbol "." *> lispVal))
+  -- A keyword in the middle of a statement probably means that the statement was not finished.
+  restart start = getRestart >>= \case
+    Nothing -> return Nothing
+    Just i -> do
+      setPosition i
+      setRestart Nothing
+      attempt stmt >>= \case
+        Left _ -> restart start
+        Right s -> do
+          end <- position
+          setPosition start
+          truncatedAt i (attempt stmt) >>= either report (const (return ()))
+          setPosition end
+          return (Just s)
 
-cons :: AtLisp -> LispAST -> LispAST
-cons l (AList r) = AList (l : r)
-cons l (ADottedList r0 rs r) = ADottedList l (r0 : rs) r
-cons _ _ = error "impossible"
+  -- Skip to the end of the statement, or the next keyword. Like in mm0-rs, the character after a
+  -- space is not checked, so a keyword is only found directly after another word.
+  skip lastSpace = peek >>= mapM_ (\c ->
+    let next = advance 1 >> skip (isSpace c) in
+    if | lastSpace -> next
+       | c == ';' -> advance 1 >> ws
+       | otherwise -> ident_ >>= \case
+           Nothing -> next
+           Just _ -> ws >> getRestart >>= maybe (skip False) (const (return ())))
 
-toCurlyList :: AtLisp -> AtLisp
-toCurlyList s@(Span _ (AList [])) = s
-toCurlyList (Span _ (AList [e])) = e
-toCurlyList s@(Span _ (AList [_, _])) = s
-toCurlyList (Span r (AList [e1, op, e2])) = Span r (AList [op, e1, e2])
-toCurlyList (Span r@(o, _) e@(AList (e1 : op@(Span _ (AAtom _ tk)) : es))) =
-  case go es of
-    Nothing -> Span r (cons (Span (o, o + 1) (AAtom False ":nfx")) e)
-    Just es' -> Span r (AList (op : e1 : es'))
-  where
-  go [e2] = Just [e2]
-  go (e2 : Span _ (AAtom _ tk') : es') | tk' == tk = (e2 :) <$> go es'
-  go _ = Nothing
-toCurlyList (Span r@(o, _) e) =
-  Span r (cons (Span (o, o + 1) (AAtom False ":nfx")) e)
-
-hashAtom :: T.Text -> Parser LispAST
-hashAtom "t" = return (ABool True)
-hashAtom "f" = return (ABool False)
-hashAtom "undef" = return (AAtom False "#undef")
-hashAtom _ = empty
-
-atom :: T.Text -> Parser LispAST
-atom t = if legalIdent then return (AAtom False t) else empty where
-  legalIdent = t `elem` ["+", "-", "..."] ||
-    case T.uncons t of
-      Nothing -> False
-      Just (c, _) ->
-        (c `notElem` ("+-.@" :: String) && not (isDigit c)) ||
-        T.isPrefixOf "->" t
+parseAST :: Source -> AST
+parseAST src@(Source text _) =
+  case runP (ws >> many' stmtRecover) text (PState 0 Nothing []) of
+    Ok ss s -> AST src ss (reverse (psErrors s))
+    Failed e _ -> AST src [] [e]

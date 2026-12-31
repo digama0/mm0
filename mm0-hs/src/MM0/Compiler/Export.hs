@@ -2,7 +2,8 @@
 {-# LANGUAGE DeriveGeneric, DeriveTraversable, TypeFamilies, TypeOperators #-}
 {-# OPTIONS_GHC -Wno-unrecognised-pragmas #-}
 {-# HLINT ignore "Redundant <$>" #-}
-module MM0.Compiler.Export (export, exportK, exportKP) where
+-- | Writing the output of other tools as a binary proof file.
+module MM0.Compiler.Export (exportK, exportKP) where
 
 import GHC.Generics (Generic)
 import Control.Applicative
@@ -33,13 +34,10 @@ import qualified Data.Vector as V
 import qualified Data.Vector.Mutable.Dynamic as VD
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as T
-import MM0.Compiler.Env hiding (reportErr, getTerm, getThm)
+import MM0.Kernel.Environment hiding (getTerm)
+import MM0.Kernel.Types
 import qualified MM0.Kernel.Types as K
 import MM0.Util
-
-export :: Bool -> String -> Env -> IO ()
-export strip fname env =
-  collectDecls env >>= buildTables env >>= exportTables strip fname
 
 exportK :: Bool -> String -> [K.WCStmt] -> IO ()
 exportK strip fname pfs =
@@ -54,15 +52,6 @@ exportTables strip fname (ns, t) =
   withBinaryFile fname WriteMode $ \h -> do
     hSetBuffering h (BlockBuffering Nothing)
     putExportM h (writeMM0B strip ns t)
-
-reportErr :: Location -> T.Text -> IO ()
-reportErr _ = hPutStrLn stderr . T.unpack
-
-isPublic :: Decl -> Bool
-isPublic (DTerm _ _) = True
-isPublic DAxiom {} = True
-isPublic (DDef vis _ _ _) = vis /= Local
-isPublic (DTheorem vis _ _ _ _) = vis == Public
 
 data ProofF a =
     SVarF VarName
@@ -130,66 +119,6 @@ data ProofE =
 instance Hashable ProofE where
 
 data Name = SortName Sort | TermName TermName | ThmName ThmName
-nIdent :: Name -> Ident
-nIdent (SortName s) = s
-nIdent (TermName s) = s
-nIdent (ThmName s) = s
-
-type DeclMap = M.Map SeqNum Name
-collectDecls :: Env -> IO [Name]
-collectDecls env = do
-  m <- processDecls (H.toList (eDecls env)) M.empty
-  return $ M.elems $ H.foldlWithKey' (\m' x (s, _, _) -> M.insert s (SortName x) m') m (eSorts env)
-  where
-
-  processDecls :: [(Ident, (SeqNum, (FilePath, Range, Range), Decl, a))] -> DeclMap -> IO DeclMap
-  processDecls ((x, (s, (p, _, o), d, _)) : ds) m | isPublic d && not (M.member s m) =
-    execStateT (checkDecl' (p, o) s x d) m >>= processDecls ds
-  processDecls (_ : ds) m = processDecls ds m
-  processDecls [] m = return m
-
-  checkDecl' :: Location -> SeqNum -> Ident -> Decl -> StateT DeclMap IO ()
-  checkDecl' _ s x (DTerm _ _) = modify (M.insert s (TermName x))
-  checkDecl' o s x (DAxiom _ hs ret) = do
-    modify (M.insert s (ThmName x))
-    mapM_ (checkSExpr o s) hs
-    checkSExpr o s ret
-  checkDecl' _ s x (DDef _ _ _ Nothing) = modify (M.insert s (TermName x))
-  checkDecl' o s x (DDef _ _ _ (Just (_, e))) =
-    modify (M.insert s (TermName x)) >> checkSExpr o s e
-  checkDecl' o s x (DTheorem _ _ hs ret pr) = do
-    modify (M.insert s (ThmName x))
-    mapM_ (checkSExpr o s . snd) hs
-    checkSExpr o s ret
-    lift pr >>= mapM_ (checkProof o s . snd)
-
-  checkDecl :: Location -> SeqNum -> Ident -> StateT DeclMap IO ()
-  checkDecl o s x = case H.lookup x (eDecls env) of
-    Just (s', (p, _, o'), d, _) -> do
-      unless (s' < s) $ lift $ reportErr o $ T.pack (show x) <> " is forward-referenced"
-      m <- get
-      unless (M.member s' m) $ checkDecl' (p, o') s' x d
-    Nothing -> lift $ reportErr o $ "unknown declaration " <> T.pack (show x)
-
-  checkSExpr :: Location -> SeqNum -> SExpr -> StateT DeclMap IO ()
-  checkSExpr _ _ (SVar _) = return ()
-  checkSExpr o s (App t es) = checkDecl o s t >> mapM_ (checkSExpr o s) es
-
-  checkProof :: Location -> SeqNum -> Proof -> StateT DeclMap IO ()
-  checkProof _ _ PSorry = error "sorry found in proof"
-  checkProof _ _ (PHyp _) = return ()
-  checkProof o s (PThm t es ps) =
-    checkDecl o s t >> mapM_ (checkSExpr o s) es >> mapM_ (checkProof o s) ps
-  checkProof o s (PConv _ c p) = checkConv o s c >> checkProof o s p
-  checkProof o s (PLet _ p1 p2) = checkProof o s p1 >> checkProof o s p2
-
-  checkConv :: Location -> SeqNum -> Conv -> StateT DeclMap IO ()
-  checkConv _ _ (CVar _) = return ()
-  checkConv o s (CApp t cs) = checkDecl o s t >> mapM_ (checkConv o s) cs
-  checkConv o s (CSym c) = checkConv o s c
-  checkConv o s (CUnfold t es _ c) =
-    checkDecl o s t >> mapM_ (checkSExpr o s) es >> checkConv o s c
-
 data IOMapping a = IOMapping (IORef (M.Map Ident Int)) (VD.IOVector (Ident, a))
 data Mapping a = Mapping {mIx :: M.Map Ident Int, mArr :: V.Vector (Ident, a)}
 
@@ -204,6 +133,8 @@ pushIO (IOMapping m v) x a = do
 
 freezeMapping :: IOMapping a -> IO (Mapping a)
 freezeMapping (IOMapping m v) = liftM2 Mapping (readIORef m) (VD.unsafeFreeze v)
+
+data Visibility = Public | Local deriving (Eq)
 
 data TermData = TermData Visibility (V.Vector PBinder) DepType (Maybe ([(VarName, Sort)], SExpr))
 data ThmData = ThmData Visibility (V.Vector PBinder) ProofStmt
@@ -227,23 +158,6 @@ buildTablesWith f = do
   f (go SortName sorts) (go TermName terms) (go ThmName thms)
   liftM2 (,) (VD.unsafeFreeze ns) $
     liftM3 Tables (freezeMapping sorts) (freezeMapping terms) (freezeMapping thms)
-
-buildTables :: Env -> [Name] -> IO (V.Vector Name, Tables)
-buildTables env ds = buildTablesWith $ \mksort mkterm mkthm ->
-  forM_ ds $ \case
-    SortName s -> mksort s $ thd3 (eSorts env H.! s)
-    d -> case eDecls env H.! nIdent d of
-      (_, _, DTerm bis ret, _) ->
-        mkterm (nIdent d) $ TermData Public (V.fromList bis) ret Nothing
-      (_, _, DDef vis bis ret val, _) ->
-        mkterm (nIdent d) (TermData vis (V.fromList bis) ret val)
-      (_, _, DAxiom bis hs ret, _) ->
-        mkthm (nIdent d) $ ThmData Public (V.fromList bis) $
-          ProofStmt ((Nothing,) <$> hs) ret Nothing
-      (_, _, DTheorem vis bis hs ret val, _) -> do
-        pf <- fromMaybe (error (T.unpack (nIdent d) ++ " failed to produce a proof")) <$> val
-        mkthm (nIdent d) $ ThmData vis (V.fromList bis) $
-          ProofStmt hs ret (Just pf)
 
 buildTablesK :: ((K.WCStmt -> IO ()) -> IO ()) -> IO (V.Vector Name, Tables)
 buildTablesK ppfs =
