@@ -419,7 +419,7 @@ private def optionalType : P (Option TypeExpr) := do
   if ← has ':' then some <$> type else return none
 
 private def decl (mods : Modifiers) (sp : Span) (kind : DeclKind) : P DeclStmt := do
-  unless kind.allows mods do failAt sp "invalid modifiers for this keyword"
+  let some kind := kind.withModifiers? mods | failAt sp "invalid modifiers for this keyword"
   let name ← name_
   let bis ← binders
   let (hyps, type) ← if ← has ':' then
@@ -429,7 +429,7 @@ private def decl (mods : Modifiers) (sp : Span) (kind : DeclKind) : P DeclStmt :
     else pure ([], none)
   let value ← if ← has '=' then some <$> sexpr else pure none
   if type.isNone && value.isNone then failHere "type or value expected"
-  return { mods, kind, name, binders := bis ++ hyps, type, value }
+  return { kind, name, binders := bis ++ hyps, type, value }
 
 /-- The positions of the words in a formula. -/
 private partial def words (f : Formula) : P (Array Span) := do
@@ -548,8 +548,8 @@ private partial def command (start : Offset) (mods : Modifiers) (k : Name) : P (
     finish (.delimiter left right)
   | "term" => decl .term
   | "axiom" => decl .axiom
-  | "theorem" => decl .theorem
-  | "def" => decl .def
+  | "theorem" => decl (.theorem false)
+  | "def" => decl (.def .public)
   | "input" => inout .input
   | "output" => inout .output
   | "prefix" => nota (simpleNota .prefix) .simpleNota

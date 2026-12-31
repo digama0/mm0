@@ -34,15 +34,14 @@ private def binders (args : List VarDecl) : Doc :=
 
 namespace Decl
 
-def args : Decl → List VarDecl
-  | term t | thm t => t.args.toList
+def args (d : Decl) : List VarDecl := d.header.args.toList
 
 /-- The type of a variable in a declaration. -/
 def argSignature? (d : Decl) (x : Atom) : Option String :=
   (d.args.find? (·.name == some x)).map fun v => binderGroup d.args [v.name] v.type
 
 /-- The start of a declaration, up to the colon. -/
-private def head (keyword : String) (d : Decl) : Doc := .group (s!"{keyword} {d.name}" ++ binders d.args ++ ":")
+private def head (d : Decl) (keyword : String := toString d.keyword) : Doc := .group (s!"{keyword} {d.name}" ++ binders d.args ++ ":")
 
 end Decl
 
@@ -70,7 +69,7 @@ private def notation? (pe : ParserEnv) (t : Term) (tk : Token) (isInfix : Bool) 
   let assoc : Doc := match isInfix, n.right with
     | true, some right => s!": {prec} {if right then "rassoc" else "lassoc"}"
     | _, _ => .nil
-  let start := .group (Decl.head "notation" (.term t) ++ .softline ++ t.type ++ " =")
+  let start := .group (Decl.head (.term t) "notation" ++ .softline ++ t.type ++ " =")
   return .group <| start ++ .line ++
     .group (.join (lits.intersperse .softline) ++ assoc ++ ";")
 
@@ -89,17 +88,16 @@ def Decl.signature (p : Pretty) (d : Decl) : BaseIO String := do
   match d with
   | .term t =>
     let doc ← match t.kind with
-      | .def (some e) =>
+      | .def _ (some e) =>
         let value ← p.delimited (e.toLisp t.args.names) " $;"
-        pure <| .group (d.head s!"{t.vis.text}def" ++ .softline ++ (t.type ++ " =" : String) ++ .line ++ value)
+        pure <| .group (d.head ++ .softline ++ (t.type ++ " =" : String) ++ .line ++ value)
       | _ =>
-        pure (d.head (if t.isDef then s!"{t.vis.text}def" else "term") ++ .softline ++ (t.type ++ ";" : String))
+        pure (d.head ++ .softline ++ (t.type ++ ";" : String))
     return "\n".intercalate ((doc :: t.notations p.env.parser).map Doc.render)
   | .thm t =>
     let (hyps, ret) := t.instantiate t.args.names
     let hyps ← hyps.mapM fun h => return (← p.delimited h) ++ " >" ++ .line
-    let start := d.head (if t.isAxiom then "axiom" else s!"{t.vis.text}theorem")
-    return Doc.render <| .group <| .nest 2 <| start ++ .line ++ .join hyps ++ (← p.delimited ret) ++ ";"
+    return Doc.render <| .group <| .nest 2 <| d.head ++ .line ++ .join hyps ++ (← p.delimited ret) ++ ";"
 
 /-- Remove the spaces that are before every line of a documentation comment. -/
 def trimMargin (doc : String) : String :=

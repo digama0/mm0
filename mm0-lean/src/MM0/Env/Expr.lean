@@ -288,41 +288,38 @@ structure Sort' where
   doc : Option String := none
   mods : Modifiers
 
-inductive TermKind (args : Nat) where
-  | term
-  /-- A definition, where the value is missing if there was an error in it. -/
-  | def (value : Option (Expr args))
-
-structure Term where
+/-- What all declarations have. -/
+structure DeclHeader where
   name : Atom
-  /-- The number of terms that were declared before this one. -/
-  index : Nat := 0
   span : FileSpan
   full : Span
-  vis : Modifiers := ∅
   doc : Option String := none
   {arity : Nat}
   {bound : Nat}
   args : Telescope arity bound
+
+inductive TermKind (args : Nat) where
+  | term
+  /-- A definition, where the value is missing if there was an error in it. -/
+  | def (access : DefAccess) (value : Option (Expr args))
+
+structure Term extends DeclHeader where
+  /-- The number of terms that were declared before this one. -/
+  index : Nat := 0
   ret : Atom
   deps : BitVec bound
   kind : TermKind arity
 
-def Term.isDef (t : Term) : Bool := match t.kind with | .def _ => true | .term => false
+def Term.isDef (t : Term) : Bool := match t.kind with | .def .. => true | .term => false
+
+def Term.isLocal (t : Term) : Bool := t.kind matches .def .local _
 
 inductive ThmKind (args hyps : Nat) where
   | axiom
-  | theorem (proof : Option (Proof args hyps))
+  /-- A theorem, where the proof is missing if there was an error in it. -/
+  | theorem (isPublic : Bool) (proof : Option (Proof args hyps))
 
-structure Thm where
-  name : Atom
-  span : FileSpan
-  full : Span
-  vis : Modifiers := ∅
-  doc : Option String := none
-  {arity : Nat}
-  {bound : Nat}
-  args : Telescope arity bound
+structure Thm extends DeclHeader where
   heap : Heap ExprNode arity
   hyps : List (Option Atom × ExprNode heap.size)
   ret : ExprNode heap.size
@@ -347,14 +344,22 @@ inductive Decl where
 
 namespace Decl
 
-def name : Decl → Atom
-  | term t | thm t => t.name
+def header : Decl → DeclHeader
+  | term t => t.toDeclHeader
+  | thm t => t.toDeclHeader
 
-def span : Decl → FileSpan
-  | term t | thm t => t.span
+def name (d : Decl) : Atom := d.header.name
+def span (d : Decl) : FileSpan := d.header.span
+def doc (d : Decl) : Option String := d.header.doc
 
-def doc : Decl → Option String
-  | term t | thm t => t.doc
+/-- The keyword and modifier of a declaration. -/
+def keyword : Decl → DeclKind
+  | term t => match t.kind with
+    | .term => .term
+    | .def access _ => .def access
+  | thm t => match t.kind with
+    | .axiom => .axiom
+    | .theorem isPublic _ => .theorem isPublic
 
 def withDoc (doc : Option String) : Decl → Decl
   | term t => .term { t with doc }

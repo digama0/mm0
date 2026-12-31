@@ -1,0 +1,9 @@
+-- The target of a conversion has a `not` without an argument, so it is different from the
+-- arguments of the unfolding.
+delimiter $ ( ) $;
+provable sort wff;
+term im (a b: wff): wff;
+term not (a: wff): wff;
+def or (a b: wff): wff = $ im (not a) b $;
+axiom id (a: wff): $ im a a $;
+theorem bad (a b: wff): $ im (or (not a) b) (im (not (not a)) b) $;

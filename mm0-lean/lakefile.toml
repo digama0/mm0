@@ -1,6 +1,6 @@
 name = "mm0-lean"
 version = "0.1.0"
-defaultTargets = ["mm0-lean"]
+defaultTargets = ["mm0-lean", "MM0"]
 
 [[require]]
 name = "NonEmpty"
@@ -16,6 +16,8 @@ rev = "v4.38.0-rc2"
 [[lean_lib]]
 name = "MM0"
 srcDir = "src"
+# All modules, including examples that the compiler does not use
+globs = ["MM0.+"]
 
 [[lean_exe]]
 name = "mm0-lean"

@@ -43,7 +43,7 @@ private partial def stmt (s : Stmt) (full : Span := s.span) (doc : String := "")
   | .sort x mods =>
     let s := { name := x.text, span := ← fileSpan x.span, full, doc := doc?, mods }
     if let some r := (← getEnv).sortConflict? s then throwE (r.toDiagnostic x.span)
-    modifyEnv (·.insertSort s)
+    modifyEnv (·.declareSort s)
   | .decl d => elabDecl full d doc?
   | .delimiter ls rs => modifyParser (·.addDelimiters ls rs)
   | .simpleNota n => elabSimpleNota n

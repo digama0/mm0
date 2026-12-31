@@ -64,14 +64,57 @@ def filter (ms : Modifiers) (p : Modifier → Bool) : Modifiers := ofList (ms.to
 
 end Modifiers
 
-inductive DeclKind where
-  | term | axiom | theorem | def
-  deriving BEq
+/-- Where a definition can be used and unfolded. -/
+inductive DefAccess where
+  | «public» | abstract | «local»
+  deriving DecidableEq
 
-def DeclKind.allows (k : DeclKind) (ms : Modifiers) : Bool :=
-  match k, ms.toList with
-  | _, [] | .def, [.abstract] | .def, [.local] | .theorem, [.pub] => true
-  | _, _ => false
+def DefAccess.ofModifiers? (ms : Modifiers) : Option DefAccess :=
+  match ms.toList with
+  | [] => some .public
+  | [.abstract] => some .abstract
+  | [.local] => some .local
+  | _ => none
+
+/-- Is a theorem public, if it has these modifiers? -/
+def Modifiers.isPublic? (ms : Modifiers) : Option Bool :=
+  match ms.toList with
+  | [] => some false
+  | [.pub] => some true
+  | _ => none
+
+/-- The kinds of declarations, with the modifiers that are allowed for them. -/
+inductive DeclKind where
+  | term
+  | axiom
+  | theorem (isPublic : Bool)
+  | def (access : DefAccess)
+
+namespace DeclKind
+
+/-- Add modifiers to a kind that does not have any, if they are allowed. -/
+def withModifiers? (ms : Modifiers) : DeclKind → Option DeclKind
+  | .def _ => (DefAccess.ofModifiers? ms).map .def
+  | .theorem _ => ms.isPublic?.map .theorem
+  | k => if ms.isEmpty then some k else none
+
+def modifier? : DeclKind → Option Modifier
+  | .theorem true => some .pub
+  | .def .abstract => some .abstract
+  | .def .local => some .local
+  | _ => none
+
+/-- The keyword, with its modifier. -/
+instance : ToString DeclKind where
+  toString k :=
+    let keyword := match k with
+      | .term => "term"
+      | .axiom => "axiom"
+      | .theorem _ => "theorem"
+      | .def _ => "def"
+    k.modifier?.elim keyword (s!"{·} {keyword}")
+
+end DeclKind
 
 /-! ### Expressions -/
 
@@ -148,7 +191,6 @@ structure Binder where
 def Binder.nameSpan (b : Binder) : Span := (b.name.map Name.span).getD b.span
 
 structure DeclStmt where
-  mods : Modifiers
   kind : DeclKind
   name : Name
   binders : List Binder

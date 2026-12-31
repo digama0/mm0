@@ -180,7 +180,11 @@ private def importStmt (sp : Span) (other : Env) (copier : Copier) (s : StmtTrac
 /-- Add everything in another environment to the current one. -/
 def importEnv (sp : Span) (other : Env) : Elab Unit := reporting () do
   let copier ← Copier.new (← read).unique
-  other.stmts.forM (importStmt sp other copier)
+  let result ← tryE (other.stmts.forM (importStmt sp other copier))
+  modifyEnv fun env => { env with core := env.core.merge other.core fun
+    | .sort s => env.sorts.contains s.name
+    | d => env.decls.contains d.name }
+  if let .error e := result then throwE e
   let (env, conflicts) := (← getEnv).mergeParser sp other.parser
   modifyEnv fun _ => env
   conflicts.forM report

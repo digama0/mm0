@@ -46,10 +46,10 @@ private def heap (h : Heap ExprNode n) (args : Telescope n b) : Write (Vector St
   h.evalM (argNames args) fun _ _ => expr
 
 private def term (t : Term) : Except String String := do
-  let vis := if t.vis == {.local} then "local " else ""
+  let vis := if t.isLocal then "local " else ""
   let kind := if t.isDef then "def" else "term"
   let head := s!"({vis}{kind} {t.name} {← binders t.args} ({t.ret} {← deps t.args.boundNames t.deps.toNat})"
-  let .def (some v) := t.kind | return head
+  let .def _ (some v) := t.kind | return head
   let (e, ds) ← (do expr (← heap v.heap t.args) v.head : Write String).run ∅
   return s!"{head}\n{dummies ds}\n{e}"
 
@@ -131,7 +131,7 @@ private partial def ProofContext.proof (cx : ProofContext n h) (hk : k ≤ cx.he
   | .cong t cs => return .paren ((t : Block) ++ .lines (← cs.mapM go))
   | .unfold t es e c =>
     let es ← es.mapM go
-    let some { kind := .def (some v), .. } := cx.env.term? t | throw s!"def {t} missing value"
+    let some { kind := .def _ (some v), .. } := cx.env.term? t | throw s!"def {t} missing value"
     let ds ← (dummyValues v cx.heap (e.lift hk)).mapM (value cx)
     return .paren <| (s!":unfold {t} " : Block) ++ .paren (.join " " es) ++ (" " : Block) ++
       .paren (.join " " ds) ++ .lines [← go c]
@@ -165,7 +165,10 @@ private def ProofContext.withLets (cx : ProofContext n h) (firstLet : Nat) (p : 
   return String.join lets.toList ++ b.render ++ "".pushn ')' lets.size
 
 private def thm (env : Env) (t : Thm) : Except String String := do
-  let kind := if t.isAxiom then "axiom" else if t.vis == {.pub} then "theorem" else "local theorem"
+  let kind := match t.kind with
+    | .axiom => "axiom"
+    | .theorem true _ => "theorem"
+    | .theorem false _ => "local theorem"
   let ((hyps, ret), ds) ← StateT.run (s := ∅) do
     let vals ← heap t.heap t.args
     let hyps ← t.hyps.mapM fun (h, e) => do
@@ -176,8 +179,8 @@ private def thm (env : Env) (t : Thm) : Except String String := do
   let head := s!"({kind} {t.name} {← binders t.args}{hyps}\n  {ret}"
   match t.kind with
   | .axiom => return head
-  | .theorem none => throw s!"proof {t.name} missing"
-  | .theorem (some p) =>
+  | .theorem _ none => throw s!"proof {t.name} missing"
+  | .theorem _ (some p) =>
     let cx : ProofContext t.arity t.hyps.length := {
       env, argNames := argNames t.args, hypNames := t.hypNames.toArray, heap := p.heap }
     let names := t.args.toList.filterMap (·.name) ++ t.hypNames.filterMap id ++ ds.keys

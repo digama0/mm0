@@ -33,8 +33,8 @@ private def span : Span := c.stmt.name.span
 
 /-- Can this be used by the corresponding MM0 file? -/
 private def isPublic : Bool := !c.mm0Mode && match c.stmt.kind with
-  | .def => !c.stmt.mods.has .local && !c.stmt.mods.has .abstract
-  | .theorem => c.stmt.mods.has .pub
+  | .def access => access == .public
+  | .theorem isPublic => isPublic
   | _ => true
 
 /-- Report an error, and do not add the declaration. -/
@@ -155,13 +155,14 @@ private def elabValue (args : Args) (ret : Option Ret) (sp : Span) (v : Val) :
       throwAt ret.span s!"variables {braces (names missing fun _ => true)} missing from dependencies"
     return (sort, allowed, e)
 
-private def term (hyps : List Hyp) : Elab Unit := do
+/-- Elaborate a term, or a definition if it has an access modifier. -/
+private def term (access? : Option DefAccess) (hyps : List Hyp) : Elab Unit := do
   let d := c.stmt
   for h in hyps do c.fail (.error h.binder.span "term/def declarations have no hypotheses")
   let ret ← c.ret?
   match d.value with
-  | some v => if d.kind == .term then c.fail (.error v.span "term declarations have no definition")
-  | none => if d.kind == .def && !c.mm0Mode then report (.warning c.span "def declaration missing value")
+  | some v => if access?.isNone then c.fail (.error v.span "term declarations have no definition")
+  | none => if access?.isSome && !c.mm0Mode then report (.warning c.span "def declaration missing value")
   let val ← d.value.bindM fun e => reporting none do
     unless e.kind matches .formula _ do warnMM0 e.span "expected formula"
     let v ← evalLisp e
@@ -169,15 +170,15 @@ private def term (hyps : List Hyp) : Elab Unit := do
   (← finalizeVars true val.isSome).forM c.fail
   if ← c.failed.get then return
   let args ← elabArgs
-  let (ret, deps, kind) ← match val, ret with
+  let (ret, deps, value) ← match val, ret with
     | some (sp, v), ret =>
       let (sort, deps, e) ← elabValue args ret sp v
-      pure (sort, deps, TermKind.def (some e))
-    | none, some ret => pure (ret.sort, args.deps.of ret.deps, if d.kind == .term then .term else .def none)
+      pure (sort, deps, some e)
+    | none, some ret => pure (ret.sort, args.deps.of ret.deps, none)
     | none, none => throwAt c.full "expected type or value"
   addDecl c.span <| .term {
-    name := d.name.text, span := ← fileSpan c.span, full := c.full, vis := d.mods, doc := c.doc
-    args := args.ctx, ret, deps := .ofNat _ deps, kind }
+    name := d.name.text, span := ← fileSpan c.span, full := c.full, doc := c.doc
+    args := args.ctx, ret, deps := .ofNat _ deps, kind := access?.elim .term (.def · value) }
 
 /-! ### Axioms and theorems -/
 
@@ -202,9 +203,10 @@ private def proof (b : Builder n) (hyps : List (Hyp × Nat)) (k : Nat) (ret : Va
     if checkUnused && !(← b.isShared node) then report (.warning sp "Unused hypothesis")
   b.proof k (hyps.map (·.2.2)) p
 
-private def thm (hyps : List Hyp) : Elab Unit := do
+/-- Elaborate a theorem that is public or not, or an axiom. -/
+private def thm (isPublic? : Option Bool) (hyps : List Hyp) : Elab Unit := do
   let d := c.stmt
-  let isAxiom := d.kind == .axiom
+  let isAxiom := isPublic?.isNone
   if d.value.isNone then
     for bi in d.binders do
       if bi.kind == .dummy then report (.warning bi.nameSpan "useless dummy variable")
@@ -229,16 +231,14 @@ private def thm (hyps : List Hyp) : Elab Unit := do
   let retNode ← b.addExpr ret
   let r ← b.exprs
   let thm : Thm := {
-    name := d.name.text, span, full := c.full, vis := d.mods, doc := c.doc, args := args.ctx, heap := r.heap
+    name := d.name.text, span, full := c.full, doc := c.doc, args := args.ctx, heap := r.heap
     hyps := List.zipWith (fun h i => (h.name, r.node i)) hyps hypNodes
     ret := r.node retNode, kind := .axiom }
-  let kind ← match d.value with
+  let proof ← match d.value with
     | some e =>
-      if (← getOptions).checkProofs then
-        .theorem <$> reporting none (c.proof b (hyps.zip hypNodes) _ ret e)
-      else pure (.theorem none)
-    | none => pure (if isAxiom then .axiom else .theorem none)
-  addDecl c.span (.thm { thm with kind })
+      if (← getOptions).checkProofs then reporting none (c.proof b (hyps.zip hypNodes) _ ret e) else pure none
+    | none => pure none
+  addDecl c.span (.thm { thm with kind := isPublic?.elim .axiom (.theorem · proof) })
 
 end Ctx
 
@@ -247,11 +247,15 @@ end ElabDecl
 /-- Elaborate a declaration, given the position of the statement and the documentation. -/
 def elabDecl (full : Span) (stmt : DeclStmt) (doc : Option String) : Elab Unit := do
   let c : ElabDecl.Ctx := { stmt, full, doc, mm0Mode := (← read).mm0Mode, failed := ← IO.mkRef false }
-  unless stmt.mods.isEmpty do warnMM0 c.span "decl modifiers not allowed"
+  if stmt.kind.modifier?.isSome then warnMM0 c.span "decl modifiers not allowed"
   setLocal {}
   let hyps ← c.binders
   if stmt.name.text == "_" then warnMM0 c.span "declaration name required"
-  if stmt.kind == .term || stmt.kind == .def then c.term hyps else c.thm hyps
+  match stmt.kind with
+  | .term => c.term none hyps
+  | .def access => c.term access hyps
+  | .axiom => c.thm none hyps
+  | .theorem isPublic => c.thm isPublic hyps
   setLocal {}
 
 end MM0

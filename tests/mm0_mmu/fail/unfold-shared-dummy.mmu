@@ -1,0 +1,8 @@
+(sort wff provable)
+(sort nat)
+(term F () (wff ()))
+(term same ((x nat) (y nat)) (wff ()))
+(axiom same_self ((x nat)) () (same x x))
+(local def d () (wff ()) ((y nat) (z nat)) (same y z))
+(theorem bad ((x nat)) () (F) ()
+  (:conv (d) (:unfold d () (x x) (same x x)) (same_self (x))))

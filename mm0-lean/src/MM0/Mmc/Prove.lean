@@ -121,8 +121,8 @@ private def addDef (part : Part) (sort : Atom) (value : Tm) : Elab Tm := do
   let value ← b.expr (← Emit.expr b value)
   let name := part.name program
   addDecl sp <| .term {
-    name, span := ← fileSpan sp, full := sp, vis := {.local}, doc := part.doc program
-    args := .nil, ret := sort, deps := 0, kind := .def (some value) }
+    name, span := ← fileSpan sp, full := sp, doc := part.doc program
+    args := .nil, ret := sort, deps := 0, kind := .def .local (some value) }
   return name
 
 /-- Add a theorem. The result is a proof that uses it. -/
@@ -136,7 +136,7 @@ private def addTheorem (part : Part) (proof : Search Pf) : Elab Pf := do
   let proof ← b.proof 0 [] (← Emit.proof b p)
   let thm : Thm := {
     name := part.name program, span, full := sp, doc := part.doc program
-    args := .nil, heap := ret.heap, hyps := [], ret := ret.head, kind := .theorem (some proof) }
+    args := .nil, heap := ret.heap, hyps := [], ret := ret.head, kind := .theorem false (some proof) }
   addDecl sp (.thm thm)
   return .thm thm [] p.concl []
 

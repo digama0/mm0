@@ -20,6 +20,56 @@ MMC programs are parsed and type checked with the same messages as in `mm0-rs`, 
 
 `mm0-lean server` is a language server, which uses the message types of Lean's own server (`Lean.Data.Lsp`). It has diagnostics, hover, go to definition, document symbols and completion. Changed files are elaborated again together with the open files that import them, and imports see the text in the editor.
 
+## The core of MM0
+
+`src/MM0/Core/` is a definition of MM0 in about 2000 lines, with examples and proofs, for readers who want to know what MM0 is and not how a compiler works. It has two parts, which can be read in this order, and examples:
+
+`Spec/` is what an `.mm0` file says. This is the part that has to be read and trusted.
+
+1. `Sort`: sorts and their modifiers. There is a type for each use of a sort: `BoundSort` (not `strict`), `DummySort` (also not `free`), `TermSort` (not `pure`) and `ProvableSort`.
+2. `Context`: the arguments of a declaration, variables as de Bruijn indices, and sets of variables.
+3. `Expr`: terms and expressions. The type of an expression has its sort, so incorrect expressions cannot be written down.
+4. `Statement`: definitions, and what axioms and theorems say.
+5. `Theory`: what has been declared, and when a new declaration is valid.
+6. `Spec`: a specification is a list of valid statements. Everything in it is declared before it is used, and every name is new.
+
+`Proof/` is why it is true.
+
+1. `Subst`: substitution, and disjoint variable conditions.
+2. `Provable`: the rules of proofs. `Proves E A` says that the theorem `A` follows from the theory `E`.
+3. `Implements`: proving everything in a specification in order, without other sorts, terms or axioms.
+4. `Extend`: what was proved stays true when more is declared.
+5. `Substitution`: the variables in a proof can be replaced by expressions.
+6. `Axioms`: theorems and lemmas are never needed in a proof. Everything follows from the axioms and definitions.
+7. `Model`: a meaning for sorts and terms.
+8. `Soundness`: if the axioms and definitions are valid in a model, then everything that can be proved is valid.
+
+`Example/` has a directory for each example:
+
+* `Logic`: a small logic. `Spec` is the specification, `Proof` proves it, and `Model` shows that its axioms do not contradict each other. `Spec` can be read right after `Spec/`.
+* `Rename`: a specification that needs a local definition, because definitions can rename bound variables. `Proof` is the proof with the definition, and `NoProof` shows that there is none without it.
+
+An `.mm1` file is a program that makes these things, so there is nothing about MM1 here.
+
+### How the compiler uses it
+
+The compiler works with expressions and proofs that can be incorrect, since lisp code can make them, and that share subexpressions. `Env/Check` and `Env/Verify` turn a declaration into the core language, or report an error:
+
+* `Env/Typed`: names as sorts and terms of the core language
+* `Env/Compare`: decides if two expressions are equal, with a proof
+* `Env/Development`: the declarations of a file, with a proof that they implement a specification
+* `Env/Check`: checks statements and definitions
+* `Env/Verify`: checks proofs, and adds the declaration to the `Development`
+
+The main result is `Development.implements`. It says that `D.spec` is implemented by `D.theory`: everything that the compiler accepted follows from the specification `D.spec`. This specification is what the file says to its readers: the sorts, terms and axioms, and the public definitions and theorems. It is made from the file, and comparing it with an `.mm0` file is the job of `mm0-c`.
+
+Nothing is assumed silently:
+
+* A theorem is an axiom of `D.spec` if its proof is missing (`sorry`, or a theorem in an `.mm0` file), or if it has too many variables. A definition without a value is a term.
+* `mm0-rs` allows the same variable for two dummy variables when a definition is unfolded, if they are only used once. This is not sound, and MM0 does not allow it. A theorem that needs this is accepted like in `mm0-rs`, but it is also an axiom of `D.spec`.
+* If something public uses a local definition, then `D.spec` has the local definitions too, since it cannot be read without them.
+* If imported files declare different things with the same name, then there is an error, and `isJustified` is false. In that case there is no claim.
+
 ## Design
 
 Incorrect data is ruled out by types where possible:
@@ -34,6 +84,7 @@ The files are in `src/MM0/`:
 | directory | |
 | --------- | - |
 | `Syntax/` | positions, and the syntax of files; the parser uses `Std.Internal.Parsec`, and tokens are a `String.Slice` of the file |
+| `Core/` | the definition of MM0, see above |
 | `Env/` | expressions and proofs, declarations and notations, reading math formulas, and checking declarations before they are added |
 | `Print/` | printing math formulas, declarations and errors |
 | `Lisp/` | lisp values, compiling lisp to `Ir`, and running it |

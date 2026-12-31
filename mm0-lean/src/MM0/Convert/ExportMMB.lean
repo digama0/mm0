@@ -242,7 +242,7 @@ private def termEntry (t : Term) : Except String ((Nat → ByteArray) × ByteArr
     [u16 t.arity, u8 (ns.sort t.ret ||| if t.isDef then 0x80 else 0), u8 0, u32 pos]
   let value ← match t.kind with
     | .term => pure .empty
-    | .def v =>
+    | .def _ v =>
       let v ← definition t v
       (·.1) <$> runWrite v.heap (writeUnify ns v.heap v.head)
   return (header, binders ns t.args ++ varType ns false t.ret t.deps.toNat ++ value)
@@ -277,14 +277,14 @@ private def sortStatement (s : Sort') : ByteArray × Names := (statement 0x04, {
 
 private def termStatement (t : Term) : Except String (ByteArray × Names) := do
   let names := { kind := .term, name := t.name, vars := varNames t.args }
-  let .def v := t.kind | return (statement 0x05, names)
+  let .def _ v := t.kind | return (statement 0x05, names)
   let v ← definition t v
   let (body, ds) ← runWrite v.heap (writeExpr ns v.heap v.head)
-  return (statement (if t.vis == {.local} then 0x0D else 0x05) body, { names with vars := names.vars ++ ds })
+  return (statement (if t.isLocal then 0x0D else 0x05) body, { names with vars := names.vars ++ ds })
 
 private def thmStatement (t : Thm) : Except String (ByteArray × Names) := do
   let (body, ds) ← match t.kind with
-    | .theorem (some p) => runWrite p.heap do
+    | .theorem _ (some p) => runWrite p.heap do
       let hyps ← p.hypNodes.foldlM (init := #[]) fun hyps h => do
         let .hyp _ e := h.deref p.heap | throw "expected a hypothesis"
         writeProof ns p.heap hyps e
@@ -298,7 +298,10 @@ private def thmStatement (t : Thm) : Except String (ByteArray × Names) := do
         discard push
       writeExpr ns t.heap t.ret
       unless t.isAxiom do cmd .sorry
-  let code := if t.isAxiom then 0x02 else if t.vis == {.pub} then 0x06 else 0x0E
+  let code := match t.kind with
+    | .axiom => 0x02
+    | .theorem true _ => 0x06
+    | .theorem false _ => 0x0E
   return (statement code body, {
     kind := .thm, name := t.name, vars := varNames t.args ++ ds, hyps := t.hypNames.map (·.getD "_") })
 
@@ -422,7 +425,7 @@ def exportMMB (env : Env) (strip : Bool) : Except String (ByteArray × List Stri
     body := body ++ statement
   body := body.push 0
   let sorries := thms.filterMap fun t =>
-    if t.kind matches .theorem none then some s!"theorem {t.name} contains sorry" else none
+    if t.kind matches .theorem _ none then some s!"theorem {t.name} contains sorry" else none
   let (indexPos, debug, warnings) :=
     if strip then (0, u32 0, []) else debugTables env.parser (headerSize + body.size) names.toList
   let header := concat ["MM0B".toUTF8, u8 1, u8 sorts.length, u16 0, u32 terms.length, u32 thms.length,

@@ -135,7 +135,7 @@ def Search.run (m : Search Pf) (rules : Rules) : Elab Pf := do
 
 /-- The value of a definition without arguments. -/
 def constant? (env : Env) (x : Atom) : Option Tm := do
-  let { arity := 0, kind := .def (some e), .. } ← env.term? x | none
+  let { arity := 0, kind := .def _ (some e), .. } ← env.term? x | none
   return .ofNode (e.heap.eval #v[] fun _ => Tm.ofNode) e.head
 
 namespace Emit

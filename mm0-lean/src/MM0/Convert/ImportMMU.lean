@@ -226,9 +226,9 @@ private def sortCommand (start : Offset) : Import Unit := do
   let mods ← modifiers Modifier.ofSort (← ident?)
   let s := { name := x, span := ← fileSpan sp, full := ← finish start, mods := .ofList mods }
   if let some r := (← getEnv).sortConflict? s then throwE (r.toDiagnostic sp)
-  modifyEnv (·.insertSort s)
+  modifyEnv (·.declareSort s)
 
-private def termCommand (start : Offset) (isDef : Bool) (vis : Modifiers := ∅) : Import Unit := do
+private def termCommand (start : Offset) (access? : Option DefAccess) : Import Unit := do
   let ⟨sp, x⟩ ← name
   let bs ← binders
   char '('
@@ -237,20 +237,20 @@ private def termCommand (start : Offset) (isDef : Bool) (vis : Modifiers := ∅)
   let ds ← deps bs.bvs
   char ')'
   let span ← fileSpan sp
-  let kind : TermKind bs.arity ← if !isDef then pure .term else do
+  let kind : TermKind bs.arity ← access?.elim (pure .term) fun access => do
     let vars ← dummies bs.vars
     let b ← Builder.new span {} bs.ctx
-    pure (.def (some (← b.expr (← expr b vars))))
+    return .def access (some (← b.expr (← expr b vars)))
   addDecl (notations := false) sp <| .term {
-    name := x, span, full := ← finish start, vis, args := bs.ctx, ret, deps := .ofNat _ ds, kind }
+    name := x, span, full := ← finish start, args := bs.ctx, ret, deps := .ofNat _ ds, kind }
 
-private def thmCommand (start : Offset) (isAxiom : Bool) (vis : Modifiers := ∅) : Import Unit := do
+private def thmCommand (start : Offset) (isPublic? : Option Bool) : Import Unit := do
   let ⟨sp, x⟩ ← name
   let bs ← binders
   let span ← fileSpan sp
   let b ← Builder.new span {} bs.ctx
   let hyps ← parens do
-    if isAxiom then return (none, ← expr b bs.vars)
+    if isPublic?.isNone then return (none, ← expr b bs.vars)
     char '('
     let h ← ident
     let e ← expr b bs.vars
@@ -259,26 +259,26 @@ private def thmCommand (start : Offset) (isAxiom : Bool) (vis : Modifiers := ∅
   let ret ← expr b bs.vars
   let r ← b.exprs
   let thm : Thm := {
-    name := x, span, full := default, vis, args := bs.ctx, heap := r.heap
+    name := x, span, full := default, args := bs.ctx, heap := r.heap
     hyps := hyps.map fun (h, e) => (h, r.node e)
     ret := r.node ret, kind := .axiom }
-  let kind ← if isAxiom then pure .axiom else do
+  let kind ← isPublic?.elim (pure .axiom) fun isPublic => do
     let vars ← dummies bs.vars
     let hs ← hyps.zipIdx.filterMapM fun ((h, e), i) => h.mapM fun h => return (h, ← b.add (.hyp i e))
     let p ← proof b vars (.ofList hs) .proof
-    pure (.theorem (some (← b.proof _ (hs.map (·.2)) p)))
+    return .theorem isPublic (some (← b.proof _ (hs.map (·.2)) p))
   addDecl (notations := false) sp (.thm { thm with full := ← finish start, kind })
 
 private def command (start : Offset) : Import Unit := do
   match (← ident?).map (·.text) with
   | some "sort" => sortCommand start
-  | some "term" => termCommand start (isDef := false)
-  | some "def" => termCommand start (isDef := true)
-  | some "axiom" => thmCommand start (isAxiom := true)
-  | some "theorem" => thmCommand start (isAxiom := false) {.pub}
+  | some "term" => termCommand start none
+  | some "def" => termCommand start (some .public)
+  | some "axiom" => thmCommand start none
+  | some "theorem" => thmCommand start (some true)
   | some "local" => match (← ident?).map (·.text) with
-    | some "def" => termCommand start (isDef := true) {.local}
-    | some "theorem" => thmCommand start (isAxiom := false)
+    | some "def" => termCommand start (some .local)
+    | some "theorem" => thmCommand start (some false)
     | _ => failHere "expecting 'def' or 'theorem'"
   | _ => failHere "expecting command keyword"
 

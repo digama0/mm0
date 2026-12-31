@@ -1,5 +1,5 @@
 import Std.Data.HashSet
-import MM0.Env.Expr
+import MM0.Env.Development
 
 /-! The environment: the sorts, terms, theorems, notations and lisp globals of a file. -/
 
@@ -110,6 +110,8 @@ inductive StmtTrace where
 structure Env where
   sorts : HashMap Atom Sort' := ∅
   decls : HashMap Atom Decl := ∅
+  /-- The declarations in the core language. The ones with an error in the statement are missing. -/
+  core : Development := ∅
   stmts : Array StmtTrace := #[]
   lisp : HashMap Atom LispData := ∅
   parser : ParserEnv := {}
@@ -132,6 +134,8 @@ def term? (env : Env) (x : Atom) : Option Term :=
 
 def thm? (env : Env) (x : Atom) : Option Thm :=
   match env.decls[x]? with | some (.thm t) => some t | _ => none
+
+def sortDecl? (env : Env) (s : Atom) : Option SortDecl := env.sorts[s]?.map fun s' => { name := s, info := s'.mods.sortInfo }
 
 /-- Does a sort have a modifier? -/
 def sortIs (env : Env) (s : Atom) (m : Modifier) : Bool := env.sorts[s]?.any (·.mods.has m)
@@ -161,6 +165,11 @@ def insertSort (env : Env) (s : Sort') : Env :=
   if env.sorts.contains s.name then env else { env with
     sorts := env.sorts.insert s.name s
     stmts := env.stmts.push (.sort s.name) }
+
+/-- Add a sort, also to the declarations in the core language. -/
+def declareSort (env : Env) (s : Sort') : Env :=
+  let env := env.insertSort s
+  { env with core := env.core.check (.sort { name := s.name, info := s.mods.sortInfo }) trivial }
 
 /-- Is there a different declaration with the same name? -/
 def declConflict? (env : Env) (d : Decl) : Option Redeclaration := do
@@ -300,15 +309,12 @@ where
       | .bound s => .list [x, .atom s] :: go (bvs ++ [x]) rest
       | .reg s ds => .list [x, .atom s, .list (ds.select bvs)] :: go bvs rest
 
-private def Modifiers.visToLisp (vis : Modifiers) : Val :=
-  match [Modifier.pub, .abstract, .local].find? vis.has with
-  | some m => .atom (toString m)
-  | none => .list []
+private def Decl.visToLisp (d : Decl) : Val := d.keyword.modifier?.elim (.list []) (.atom <| toString ·)
 
 /-- The dummy variables and proof of a theorem. -/
 def Thm.proofToLisp (t : Thm) : Val :=
   match t.kind with
-  | .theorem (some p) =>
+  | .theorem _ (some p) =>
     .list [dummiesToLisp p.dummies, p.head.toLisp t.hypNames (p.heapToLisp t.hypNames t.args.names)]
   | _ => .atom ":sorry"
 
@@ -316,17 +322,17 @@ def Thm.proofToLisp (t : Thm) : Val :=
 def Env.declToLisp (env : Env) (x : Atom) : Val :=
   match env.decls[x]? with
   | none => .undef
-  | some (.term t) =>
+  | some d@(.term t) =>
     let bvs := t.args.boundNames.map fun x => Val.atom (x.getD "_")
     let ret := .list [.atom t.ret, .list (Deps.select t.deps.toNat bvs)]
     .list <| [.atom (if t.isDef then "def" else "term"), .atom x, bindersToLisp t.args, ret] ++
       match t.kind with
-      | .def (some v) => [t.vis.visToLisp, dummiesToLisp v.dummies, v.toLisp t.args.names]
+      | .def _ (some v) => [d.visToLisp, dummiesToLisp v.dummies, v.toLisp t.args.names]
       | _ => []
-  | some (.thm t) =>
+  | some d@(.thm t) =>
     let (hyps, ret) := t.instantiate t.args.names
     let hyps := List.zipWith (fun x h => .list [.atom (x.getD "_"), h]) t.hypNames hyps
     .list <| [.atom (if t.isAxiom then "axiom" else "theorem"), .atom x, bindersToLisp t.args, .list hyps, ret] ++
-      if t.isAxiom then [] else [t.vis.visToLisp, .proc (.proofThunk x)]
+      if t.isAxiom then [] else [d.visToLisp, .proc (.proofThunk x)]
 
 end MM0

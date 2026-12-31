@@ -91,6 +91,9 @@ if [ -d mm1 ]; then
   print_section "mm1: pass"
   run_all ./run.sh mm1/ pass mm1 pass
 
+  print_section "mm1: fail"
+  run_all ./run.sh mm1/ fail mm1 fail
+
   cd ..
 fi
 

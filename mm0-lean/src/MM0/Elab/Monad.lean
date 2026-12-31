@@ -214,7 +214,7 @@ def resetTimeout : Elab Unit := do
   let deadline ← (← getOptions).timeout.mapM fun t => return (← IO.monoNanosNow) + t
   (← read).deadline.set deadline
 
-/-- Call a lisp function. This is defined in `MM0.Eval`, which depends on everything else. -/
+/-- Call a lisp function. This is defined in `MM0.Lisp.Eval`, which depends on everything else. -/
 @[extern "mm0_call_function"]
 private opaque callFunctionImpl (sp : Span) (f : Val) (args : List Val) (ctx : Context) : EIO Exn Val
 

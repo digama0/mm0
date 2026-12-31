@@ -246,8 +246,17 @@ verifyProof env pretty t bv0 args (MkProof heap hyps hd) = do
       NConv tgt c e -> do
         rhs <- proof Nothing e
         conv c (unref tgt) (unref rhs)
+        wellFormed <- hasArity tgt
+        check wellFormed badStructure
         return $ ProofEl (unref tgt)
       _ -> return ConvEl
+
+    -- | Do all terms in an expression have the right number of arguments?
+    hasArity = \case
+      NTerm a es -> do
+        td <- termNamed env a
+        (length es == length (tArgs td) &&) . and <$> mapM hasArity es
+      _ -> return True
 
     -- | Check that a conversion proves that two expressions are equal.
     conv c lhs rhs = case c of
@@ -256,8 +265,9 @@ verifyProof env pretty t bv0 args (MkProof heap hyps hd) = do
       NSym c' -> conv c' rhs lhs
       NCong a cs -> case (headNode lhs, headNode rhs) of
         (NTerm a1 ls, NTerm a2 rs) | a == a1 && a == a2 -> do
-          check (length cs == length ls && length cs == length rs) badStructure
+          -- An error in an argument says more than one about the number of arguments
           forM_ (zip3 cs ls rs) $ \(c', l, r) -> conv c' (unref l) (unref r)
+          check (length cs == length ls && length cs == length rs) badStructure
         _ -> wrongConv (Just a) lhs rhs
       NUnfold a es sub c' -> case headNode lhs of
         NTerm a1 ls | a == a1 -> case tKind <$> getTerm env a of

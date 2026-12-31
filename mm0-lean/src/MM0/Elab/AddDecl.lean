@@ -10,14 +10,15 @@ checked. Without notations, expressions are not shown in errors. -/
 def addDecl (sp : Span) (d : Decl) (notations : Bool := true) : Elab Unit := do
   if let some r := (← getEnv).declConflict? d then throwE (r.toDiagnostic sp)
   let isAnon := d.name == "_"
-  unless (← getEnv).decls.contains d.name do
-    let pretty ← if notations then some <$> getPretty else pure none
-    match ← d.verify (← getEnv) pretty with
-    | .ok () | .error .usesSorry => pure ()
-    | .error e =>
-      if let (.tooManyVars, false) := (e, isAnon) then report (.error sp tooManyBoundVars)
-      else throwAt sp s!"{if isAnon then "" else s!"while adding {d.name}: "}{e}"
-  unless isAnon do modifyEnv (·.insertDecl d)
+  if (← getEnv).decls.contains d.name then return
+  let pretty ← if notations then some <$> getPretty else pure none
+  let r ← d.verify (← getEnv) pretty
+  match r.error? with
+  | none | some .unproved => pure ()
+  | some e =>
+    if let (.tooManyVars, false) := (e, isAnon) then report (.error sp tooManyBoundVars)
+    else throwAt sp s!"{if isAnon then "" else s!"while adding {d.name}: "}{e}"
+  unless isAnon do modifyEnv fun env => { env.insertDecl d with core := r.core }
 
 namespace AddDecl
 
@@ -26,6 +27,7 @@ namespace AddDecl
 /-- A theorem whose proof is the result of a lisp function that has not been called yet. -/
 structure AwaitingProof where
   thm : Thm
+  isPublic : Bool
   builder : Builder thm.arity
   /-- The local context to restore. -/
   outer : LocalContext
@@ -74,14 +76,14 @@ where
     discard <| pushVar (← spanOf decl x) name { dummy := false, type }
     return args
 
-private def visibility (kind : DeclKind) (e : Val) : Elab Modifiers := do
+private def visibility (ofModifiers? : Modifiers → Option α) (e : Val) : Elab α := do
   let mods : Modifiers ← match ← e.atom? with
     | some "pub" => pure {.pub}
     | some "abstract" => pure {.abstract}
     | some "local" => pure {.local}
     | _ => if ← e.isNil then pure ∅ else throwOn decl e s!"expected visibility, got {← display e}"
-  unless kind.allows mods do throwOn decl e "invalid modifiers for this keyword"
-  return mods
+  let some vis := ofModifiers? mods | throwOn decl e "invalid modifiers for this keyword"
+  return vis
 
 /-- Get the name of a new declaration, and its position. -/
 private def newName (kind : String) (x : Val) : Elab (FileSpan × Atom) := do
@@ -100,9 +102,9 @@ private def recover (x : Atom) (m : Elab α) : Elab (Option α) := do
 
 /-- Add a term or definition from the arguments of `add-term!`. -/
 def addTerm (es : List Val) : Elab Unit := do
-  let (x, args, ret, vis, value) ← match es with
-    | [x, args, ret] => pure (x, args, ret, ∅, none)
-    | [x, args, ret, vis, ds, v] => pure (x, args, ret, ← visibility decl .def vis, some (ds, v))
+  let (x, args, ret, value) ← match es with
+    | [x, args, ret] => pure (x, args, ret, none)
+    | [x, args, ret, vis, ds, v] => pure (x, args, ret, some (← visibility decl DefAccess.ofModifiers? vis, ds, v))
     | _ => throwAt decl.span "expected 3 or 6 arguments"
   let (span, name) ← newName decl "term/def" x
   let (args, lc) ← binders decl args
@@ -111,11 +113,11 @@ def addTerm (es : List Val) : Elab Unit := do
     pure (← expectSort decl s, args.deps.of (← dependencies decl args ds))
   let kind : TermKind args.arity ← match value with
     | none => pure .term
-    | some (ds, v) => .def <$> recover name do
+    | some (access, ds, v) => .def access <$> recover name do
       let b ← Builder.new decl (← addDummies decl lc ds) args.ctx
       b.expr (← b.addExpr v)
   addDecl decl.span <| .term {
-    name, span, full := decl.span, vis, args := args.ctx, ret, deps := .ofNat _ deps, kind }
+    name, span, full := decl.span, args := args.ctx, ret, deps := .ofNat _ deps, kind }
 
 /-! ### Theorems -/
 
@@ -127,19 +129,19 @@ def finishThm (a : AwaitingProof) (pf : Val) : Elab Unit := do
     let some [ds, p] ← pf.list? | throwOn decl pf "bad proof format, expected (ds proof)"
     let b ← a.builder.withContext decl (← addDummies decl lc ds)
     b.proof _ a.hyps (← b.addProof p)
-  addDecl decl.span (.thm { a.thm with kind := .theorem proof })
+  addDecl decl.span (.thm { a.thm with kind := .theorem a.isPublic proof })
 
 /-- Add an axiom or theorem from the arguments of `add-thm!`. If the proof is a function, then return
 it. In that case the local context is the one of the theorem, until `finishThm` is called. -/
 def addThm (es : List Val) : Elab (Option (AwaitingProof × Val)) := do
-  let (x, args, hyps, ret, vis, pf) ← match es with
-    | [x, args, hyps, ret] => pure (x, args, hyps, ret, ∅, none)
-    | [x, args, hyps, ret, vis, pf] => pure (x, args, hyps, ret, ← visibility decl .theorem vis, some pf)
+  let (x, args, hyps, ret, pf) ← match es with
+    | [x, args, hyps, ret] => pure (x, args, hyps, ret, none)
+    | [x, args, hyps, ret, vis, pf] => pure (x, args, hyps, ret, some (← visibility decl Modifiers.isPublic? vis, pf))
     | _ => throwAt decl.span "expected 4 or 6 arguments"
   let (span, name) ← newName decl "axiom/theorem" x
   let (args, lc) ← binders decl args
-  let isPublic := pf.isNone || vis.has .pub
-  let statement (e : Val) : Elab Val := do elabTerm (← spanOf decl e) isPublic e .provable
+  let inPublic := pf.all (·.1)
+  let statement (e : Val) : Elab Val := do elabTerm (← spanOf decl e) inPublic e .provable
   let ((hyps, ret), lc) ← withLocal lc do
     let hyps ← (← hyps.elements).1.mapM fun h => do
       let (h :: type :: _, _) ← h.elements | syntaxError decl "syntax error" hyps
@@ -152,16 +154,16 @@ def addThm (es : List Val) : Elab (Option (AwaitingProof × Val)) := do
   let retNode ← b.addExpr ret
   let r ← b.exprs
   let thm : Thm := {
-    name, span, full := decl.span, vis, args := args.ctx, heap := r.heap
+    name, span, full := decl.span, args := args.ctx, heap := r.heap
     hyps := List.zipWith (fun (h, _) i => (h, r.node i)) hyps hypNodes
     ret := r.node retNode, kind := .axiom }
-  let some pf := pf | addDecl decl.span (.thm thm); return none
+  let some (isPublic, pf) := pf | addDecl decl.span (.thm thm); return none
   unless (← getOptions).checkProofs do
-    addDecl decl.span (.thm { thm with kind := .theorem none })
+    addDecl decl.span (.thm { thm with kind := .theorem isPublic none })
     return none
   let named := (hyps.zip hypNodes.zipIdx).filterMap fun ((h, type), e, i) => h.map fun h => (h, type, e, i)
   let hypNodes ← named.mapM fun (h, _, e, i) => b.addHyp h i e
-  let awaiting : AwaitingProof := { thm, builder := b, outer := ← getLocal, hyps := hypNodes }
+  let awaiting : AwaitingProof := { thm, isPublic, builder := b, outer := ← getLocal, hyps := hypNodes }
   setLocal (named.foldl (fun lc (h, type, _) => lc.addProof h type (.atom h)) lc)
   if ← pf.isProc then
     setGoals [.annot decl (.goal ret)]

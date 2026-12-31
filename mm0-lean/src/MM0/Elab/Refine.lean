@@ -246,7 +246,7 @@ private partial def terms (e1 e2 : Val) : Elab (Except String Conv) := do
 
 /-- Unfold a definition, and unify the result with the other expression. -/
 private partial def unfold (d : Term) (es : List Val) (e other : Val) : Elab (Except String Conv) := do
-  let .def (some v) := d.kind | return .error s!"not a definition: {d.name}"
+  let .def _ (some v) := d.kind | return .error s!"not a definition: {d.name}"
   if es.length < d.arity then return .error s!"bad term: {← display e}"
   let v ← v.unfold (argVector _ es) fun s => newMVar (.bound s) none
   match ← unify v other with

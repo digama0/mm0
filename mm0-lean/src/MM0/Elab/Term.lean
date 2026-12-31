@@ -94,7 +94,7 @@ private partial def application (decl : FileSpan) (isPublic : Bool) (e hd : Val)
   if (← getLocal).vars.contains x then throwOn decl hd s!"term '{x}' is shadowed by a local variable"
   let some t := (← getEnv).term? x | throwOn decl hd s!"term '{x}' not declared"
   let sp ← spanOf decl hd
-  if isPublic && t.vis.has .local then
+  if isPublic && t.isLocal then
     report (.warning sp s!"using private definition '{x}' in a public context")
   let args ← (es.zip t.args.types).mapM fun (e, ty) => elabTermAt decl isPublic e ty.target
   if es.length != t.arity then throwAt sp s!"expected {t.arity} arguments, got {es.length}"

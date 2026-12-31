@@ -41,7 +41,7 @@ where
   /-- `scons` is optional, and has to be defined as the concatenation of its arguments. -/
   isCons : Bool := Option.isSome do
     let t ← env.term? "scons"
-    let .def (some v) := t.kind | none
+    let .def _ (some v) := t.kind | none
     let heap ← v.heap.evalM (.ofFn fun i => [i.val]) fun _ _ => flatten
     guard (hasType t ["char", "string"] "string" && (← flatten heap v.head) == [0, 1])
 
@@ -80,7 +80,7 @@ private partial def write (env : Env) (terms : HashMap Atom StringTerm) (heap : 
   | .app t es => match terms[t]?, env.term? t with
     | some (.digit h), _ => (Part.hex (.ofNat h)).write
     | some _, _ => es.forM (write env terms heap)
-    | none, some { kind := .def (some v), .. } => do
+    | none, some { kind := .def _ (some v), .. } => do
       let args := (← es.mapM fun e => part (write env terms heap e)).toArray
       let heap ← v.heap.evalM (.ofFn (args[·]!)) fun _ _ heap e => part (write env terms heap e)
       write env terms heap v.head
